@@ -12,11 +12,21 @@ A plot function receives one context object and saves figures with
 
 Figures go to ``<output>/<run or experiment>/<category>/<plot>/``. A plot that
 fails is logged and recorded in the :class:`Report`; the rest still run.
+
+Each plot that finishes without error leaves a completion record in
+``<plot folder>/.done/``: one per output time for TIME plots, one for the whole
+run or experiment otherwise. It lists the figures written and the options, dpi
+(and, beyond TIME scope, the ``times`` selection) they were drawn with. With
+``Settings.skip_existing`` a plot is not run again when its record matches the
+current settings and every figure it lists still exists, so a resubmitted job
+carries on where the last one stopped.
 """
 
 from __future__ import annotations
 
+import json
 import logging
+import os
 from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -73,6 +83,7 @@ class Settings:
     fonts: Mapping[str, int] = field(default_factory=lambda: dict(FONT_DEFAULTS))
     plot_config: Mapping[str, Mapping[str, Any]] = field(default_factory=dict)  # per category
     times: tuple[float, ...] | None = None  # only these output times (s); None = all
+    skip_existing: bool = False  # don't redo plots whose completion record is current
 
 
 @dataclass
@@ -80,10 +91,12 @@ class Report:
     written: list[Path] = field(default_factory=list)
     failures: list[tuple[str, str, str]] = field(default_factory=list)  # (plot, where, error)
     skipped: dict[str, list[str]] = field(default_factory=dict)  # plot -> unmet requirements
+    up_to_date: int = 0  # plot calls not repeated because of skip_existing
 
     def merge(self, other: Report) -> None:
         self.written += other.written
         self.failures += other.failures
+        self.up_to_date += other.up_to_date
         for name, unmet in other.skipped.items():
             self.skipped.setdefault(name, unmet)
 
@@ -245,12 +258,64 @@ def _options(spec: PlotSpec, settings: Settings) -> dict[str, Any]:
 
 
 def _call(spec: PlotSpec, ctx: _Output, where: str, report: Report) -> None:
+    record = _record_path(ctx)
+    signature = _signature(ctx)
+    if ctx.settings.skip_existing and _is_current(record, signature):
+        log.info("%s on %s is up to date; skipped", spec.name, where)
+        report.up_to_date += 1
+        return
     try:
         spec.func(ctx)
     except Exception as exc:  # one plot failing must not stop the batch
         log.error("%s failed on %s: %s", spec.name, where, exc, exc_info=log.isEnabledFor(logging.DEBUG))
         report.failures.append((spec.name, where, f"{type(exc).__name__}: {exc}"))
+    else:
+        _write_record(record, signature, ctx)
     report.written += ctx.written
+
+
+# ------------------------------------------------------- completion records
+def _record_path(ctx: _Output) -> Path:
+    """``<plot folder>/.done/<time>s.json`` for a TIME plot, ``.done/all.json`` otherwise."""
+    name = f"{round(ctx.seconds):06d}s" if isinstance(ctx, TimeContext) else "all"
+    return ctx.outdir / ".done" / f"{name}.json"
+
+
+def _jsonable(value: Any) -> Any:
+    """value as it reads back from JSON (tuples become lists, paths and numpy scalars strings)."""
+    return json.loads(json.dumps(value, sort_keys=True, default=str))
+
+
+def _signature(ctx: _Output) -> dict[str, Any]:
+    """What the figures of one plot call depend on, besides the code."""
+    settings = ctx.settings
+    sig: dict[str, Any] = {"options": ctx.options, "dpi": settings.dpi, "fonts": dict(settings.fonts)}
+    if isinstance(ctx, TimeContext):
+        sig["input"] = [ctx.cm1.path.name, ctx.seconds]
+    else:
+        runs = ctx.all_runs if isinstance(ctx, ExperimentContext) else (ctx.run,)
+        sig["inputs"] = {run.name: [p.name for p in run.files] for run in runs if run is not None}
+        sig["times"] = None if settings.times is None else sorted(settings.times)
+    return _jsonable(sig)
+
+
+def _is_current(record: Path, signature: dict[str, Any]) -> bool:
+    """True if the record matches the signature and every figure it lists exists."""
+    try:
+        done = json.loads(record.read_text())
+    except (OSError, ValueError):
+        return False
+    if not isinstance(done, dict) or done.get("signature") != signature:
+        return False
+    return all((record.parent.parent / name).is_file() for name in done.get("figures", []))
+
+
+def _write_record(record: Path, signature: dict[str, Any], ctx: _Output) -> None:
+    figures = [os.path.relpath(p, ctx.outdir) for p in ctx.written]
+    record.parent.mkdir(parents=True, exist_ok=True)
+    tmp = record.with_name(record.name + ".tmp")
+    tmp.write_text(json.dumps({"signature": signature, "figures": figures}, indent=1))
+    os.replace(tmp, record)
 
 
 def _split_runnable(specs: Sequence[PlotSpec], first_file: Path, report: Report) -> list[PlotSpec]:

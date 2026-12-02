@@ -64,14 +64,29 @@ cm1plot run pressure /path/to/control -c config/local/derecho.yaml --times 7200
 cm1plot run wind /path/to/control -o images/
 ```
 
-Cross sections follow the system: by default each time's section runs
-through the bow apex (the forward-most point of the surface cold pool), with
-most of the window behind the gust front, and is averaged over 40 km across
-the line. Storm-relative winds use the system speed c_x, a line fit to the
-leading edge's position over an hour. `y_km`, `window_km`,
-`trailing_fraction`, `average_km` and `storm_u` in the config override
-these; see `cm1analysis/sections.py`. The momentum-transport plot
+Cross sections cut west-east along one fixed row, `y_km` (the middle of the
+domain if unset), at every time and in every run; the `pressure` sections use
+the same row unless `plots.pressure.y_km` sets their own. Along that row the
+window follows the gust front, with most of it behind the front, and each
+section is averaged over 40 km across the line. Storm-relative winds use the
+system speed c_x, a line fit to the leading edge's position over an hour.
+`auto_row: apex` or `max_wind` moves the row with the storm instead, and
+`window_km`, `trailing_fraction`, `average_km` and `storm_u` in the config
+override the rest; see `cm1analysis/sections.py`. The momentum-transport plot
 (`cmt_section`) follows Mahoney et al. (2009, MWR 137, 3316).
+
+The timeseries `section_fluxes` and `section_cooling` (and, with `-e`,
+`compare_section_fluxes` and `compare_section_cooling`, one line per run)
+average over the same slice the cross sections draw: the placed window, the
+`average_km` band across the line and 0 to `top_km`, taken from the
+`cross_section` settings and weighted by layer thickness. Hydrometeor mass
+flux rho q w is split into upward (solid) and downward (dashed) parts. Each
+part is summed over the slice and divided by every point in it, so the two
+add up to the net mean flux. Cooling is minus the mean of each `cbud*` term,
+in K/h. Each figure has the total first, then a panel per species or term, and
+writes its values to a CSV. The individual series (`flux_up_qr`,
+`flux_down_total`, `cooling_cbudevp`, `cooling_total`, ...) can also be listed
+under `metrics`.
 
 The `pressure` and `wind` decompositions solve elliptic problems per output
 time. Each plot computes its decomposition once and caches it as netCDF
@@ -82,6 +97,38 @@ with `--times`. The pressure solve is expensive at full resolution: restrict
 it with `roi_km` and turn off the diagnostic tests (`sensitivity: []`,
 `crop_test: false`, `frame_test: false`) for production runs. The wind
 partition can also be run on its own with `python -m cm1analysis.wind`.
+
+### Resubmitting a job that ran out of time
+
+By default every run redraws all of its figures. When a plot finishes without
+error, it leaves a small record in `<plot folder>/.done/`: one per output time
+for per-time plots, and one for the whole run or experiment otherwise. The
+record lists the figures it wrote and the options, dpi and fonts used. Records
+are written on every run, so add `--skip-existing` when you resubmit:
+
+```bash
+cm1plot run planar /path/to/control -c config/local/oscer.yaml --skip-existing
+```
+
+A plot is skipped only when its record matches the current settings and every
+figure it lists is still on disk. Changing an option, `--dpi`, the fonts or
+(for run and experiment plots) `--times`, or adding output files to a run,
+draws it again, as does deleting one of its figures. The record does not
+notice code changes; delete `.done/` or leave out the flag after changing a
+plot. Per-time plots resume time by time. A run- or experiment-scope plot is
+skipped only as a whole, so one cut off partway still reads the full run again.
+Figures are written under a temporary name and renamed into place, so a killed
+job never leaves a truncated image.
+
+Planar plots that build up a history (wind and downdraft swaths, the
+reflectivity progression, the run overview) and the run comparisons draw the
+full domain, so a swath is never cut off. `extent_km` zooms only the per-time
+plan views; `history_extent_km` sets the area of the others.
+
+Titles say where a near-surface field comes from: "diagnosed 10 m" (or 2 m,
+surface) for CM1's surface-layer fields u10/v10, t2 and psfc, and "lowest
+model level, 50 m" for fields read on the lowest grid level, such as sws,
+theta' and the wind when the file has no u10/v10.
 
 Plots run at one of three scopes: once per output **time**, once per **run**
 (plots that accumulate through time, such as swaths), or once per
@@ -106,6 +153,9 @@ as `$SCRATCH`, and unknown keys are reported as errors.
 
 [`jobs/`](jobs/) holds example SLURM scripts with placeholders. Copy them to
 `jobs/local/` (ignored) before filling in accounts, emails and paths.
+Job scripts should take runs, experiments and times from the config's `jobs:`
+block through `cm1plot config <file> <key>` rather than hard-coding them, so a
+change to the YAML reaches every job.
 
 ## Layout
 

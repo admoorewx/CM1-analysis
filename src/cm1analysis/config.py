@@ -20,8 +20,9 @@ from .io import DEFAULT_PATTERN
 from .registry import Category
 from .style import DEFAULT_DPI, FONT_DEFAULTS
 
-_TOP_KEYS = {"output_dir", "file_pattern", "dpi", "fonts", "experiments", "plots", "reference"}
+_TOP_KEYS = {"output_dir", "file_pattern", "dpi", "fonts", "experiments", "plots", "reference", "jobs"}
 _RUN_KEYS = {"path", "color", "marker", "label"}
+_JOB_KEYS = {"experiments", "times", "compare_times"}
 
 
 class ConfigError(ValueError):
@@ -44,6 +45,17 @@ class Run:
 
 
 @dataclass(frozen=True)
+class Jobs:
+    """What batch jobs plot (the `jobs:` block). The plotting commands ignore it;
+    job scripts read it with `cm1plot config`, so the YAML is the one place to
+    change it."""
+
+    experiments: tuple[str, ...] | None = None  # None: every group with a non-reference run
+    times: tuple[float, ...] = ()  # per-time plots; empty means every time
+    compare_times: tuple[float, ...] | None = None  # experiment comparisons; None: same as times
+
+
+@dataclass(frozen=True)
 class Config:
     output_dir: Path
     file_pattern: str = DEFAULT_PATTERN
@@ -52,6 +64,7 @@ class Config:
     experiments: dict[str, dict[str, Run]] = field(default_factory=dict)
     plots: dict[str, dict[str, Any]] = field(default_factory=dict)
     reference: str | None = None  # "group/run" compared against in experiment plots
+    jobs: Jobs = field(default_factory=Jobs)
 
     def experiment(self, name: str) -> dict[str, Run]:
         try:
@@ -72,6 +85,26 @@ class Config:
     def plot_options(self, category: Category | str) -> dict[str, Any]:
         """Options for one plot category (the `plots:` block), empty if none are set."""
         return dict(self.plots.get(str(Category(category)), {}))
+
+    def job_experiments(self) -> list[str]:
+        """Experiment groups the batch jobs plot."""
+        if self.jobs.experiments is not None:
+            return list(self.jobs.experiments)
+        ref = self.reference_run()
+        ref_path = ref.path if ref else None
+        return [g for g, runs in self.experiments.items() if any(r.path != ref_path for r in runs.values())]
+
+    def job_runs(self) -> list[Path]:
+        """Run directories the batch jobs cover: the reference, then each run of the job
+        experiments, without repeats."""
+        ref = self.reference_run()
+        paths = [ref.path] if ref else []
+        for group in self.job_experiments():
+            paths += [r.path for r in self.experiment(group).values() if r.path not in paths]
+        return paths
+
+    def reference_run(self) -> Run | None:
+        return self.run(self.reference) if self.reference else None
 
 
 def load_config(path: str | Path) -> Config:
@@ -118,10 +151,29 @@ def load_config(path: str | Path) -> Config:
         experiments=experiments,
         plots={k: dict(v or {}) for k, v in plots.items()},
         reference=raw.get("reference"),
+        jobs=_load_jobs(raw.get("jobs") or {}, f"{path}: jobs"),
     )
     if config.reference is not None:
         config.run(config.reference)  # fail now, not after the per-run plots
+    for group in config.jobs.experiments or ():
+        config.experiment(group)
     return config
+
+
+def _load_jobs(raw: dict, where: str) -> Jobs:
+    _reject_unknown(raw, _JOB_KEYS, where)
+
+    def names(value):
+        return tuple(str(v) for v in ([value] if isinstance(value, str) else value))
+
+    def times(value):
+        return tuple(float(v) for v in ([value] if isinstance(value, (int, float)) else value or ()))
+
+    return Jobs(
+        experiments=names(raw["experiments"]) if raw.get("experiments") is not None else None,
+        times=times(raw.get("times")),
+        compare_times=times(raw["compare_times"]) if raw.get("compare_times") is not None else None,
+    )
 
 
 def _resolve(value: str, base: Path) -> Path:

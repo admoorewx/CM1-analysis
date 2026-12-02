@@ -87,8 +87,8 @@ class Kind:
 KINDS = {
     "swath": Kind("swath", "Wind swath", "m s$^{-1}$", True, "wind_mask_mps", "wind_area_mps"),
     "cold_pool": Kind(
-        "cold_pool", r"Cold pool (minimum lowest-level $\theta'$)", "K", False, "cold_pool_mask_k",
-        "cold_pool_area_k",
+        "cold_pool", r"Cold pool (minimum $\theta'$ on the lowest model level)", "K", False,
+        "cold_pool_mask_k", "cold_pool_area_k",
     ),
 }  # fmt: skip
 
@@ -120,8 +120,10 @@ def _accumulate(files: tuple[Path, ...], swath_field: str, extent) -> Accumulate
     with CM1File(files[0]) as first:
         has_swath = satisfied(first, swath_field)
         has_cold = first.has("thpert")
+        label = (
+            f"lowest-model-level ({first.z_km[0] * 1000:.0f} m, CM1 sws) wind" if swath_field == "sws" else ""
+        )
     swath = cold = None
-    label = "lowest-level max wind (sws)" if swath_field == "sws" else ""
     times, x, y = [], None, None
     for path in files:
         with CM1File(path) as cm1:
@@ -206,7 +208,7 @@ def _require_reference(ctx: ExperimentContext) -> RunInput:
 def _xlabel(kind: Kind, acc_label: str) -> str:
     if kind.key == "swath":
         return f"Maximum {acc_label} speed ({kind.units})".replace("  ", " ")
-    return r"Minimum lowest-level $\theta'$ (K)"
+    return r"Minimum $\theta'$ on the lowest model level (K)"
 
 
 def _mask_text(kind: Kind, opt) -> str:
@@ -551,9 +553,11 @@ CORRELATION_FIELDS = ["cpc", "cph", "thpert", "cbudevp", "cbudmltg", "cbudmlth",
 def wind_correlations(ctx: RunContext) -> None:
     """Pearson r between the low-level wind speed and other fields, per output time.
 
-    Surface fields (``cpc``, ``cph``) are used as written; ``thpert`` at the
-    lowest level; 3-D microphysical cooling budgets (``cbud*``, negative for
-    cooling) as their column minimum, the strongest cooling above each point.
+    The wind is the diagnosed 10-m wind, or the lowest model level's if the
+    file lacks u10/v10; the title says which. 2-D fields (``cpc``, ``cph``)
+    are used as written; ``thpert`` on the lowest model level; 3-D
+    microphysical cooling budgets (``cbud*``, negative for cooling) as their
+    column minimum, the strongest cooling above each point.
     The sign is kept: wind that rises with stronger cooling gives r < 0. With
     ``storm_dbz`` set, only points with composite reflectivity above it count.
     """
@@ -568,7 +572,8 @@ def wind_correlations(ctx: RunContext) -> None:
             if not fields:
                 raise ValueError(f"none of {opt['fields']} is in {frame.cm1.path.name}")
             values = {f: [] for f in fields}
-        speed = frame.wind().speed
+        wind = frame.wind()
+        speed = wind.speed
         if opt["storm_dbz"] is not None:
             speed = np.where(frame.read("cref") > opt["storm_dbz"], speed, np.nan)
         times.append(frame.seconds)
@@ -585,7 +590,11 @@ def wind_correlations(ctx: RunContext) -> None:
     ax.set_ylim(-1.0, 1.0)
     where = "" if opt["storm_dbz"] is None else f" (cref > {opt['storm_dbz']:g} dBZ)"
     _style(
-        ax, ctx, "Time (h)", "Pearson r", f"{ctx.run.display_name}: correlation with low-level wind{where}"
+        ax,
+        ctx,
+        "Time (h)",
+        "Pearson r",
+        f"{ctx.run.display_name}: correlation with {wind.label} wind speed{where}",
     )
     ax.legend(fontsize=ctx.fonts["legend"], ncol=2)
     png = ctx.save(fig)

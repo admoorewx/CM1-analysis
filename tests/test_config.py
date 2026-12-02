@@ -60,3 +60,39 @@ def test_unknown_experiment(tmp_path):
     cfg = load_config(write(tmp_path, "output_dir: out\n"))
     with pytest.raises(ConfigError, match="no experiment"):
         cfg.experiment("lapse_rate")
+
+
+JOBS_BASE = """output_dir: out
+reference: control/control
+experiments:
+  control:
+    control: {path: /runs/control}
+  shear: {s1: {path: /runs/s1}, s2: {path: /runs/s2}}
+  lapse: {control: {path: /runs/control}, l1: {path: /runs/l1}}
+"""
+
+
+def test_jobs_defaults(tmp_path):
+    cfg = load_config(write(tmp_path, JOBS_BASE))
+    # The reference-only group is left out; the others in file order.
+    assert cfg.job_experiments() == ["shear", "lapse"]
+    assert cfg.job_runs() == [Path(f"/runs/{r}") for r in ("control", "s1", "s2", "l1")]
+    assert cfg.jobs.times == () and cfg.jobs.compare_times is None
+
+
+def test_jobs_block(tmp_path):
+    text = JOBS_BASE + "jobs: {experiments: shear, times: [21600, 35400], compare_times: 35400}\n"
+    cfg = load_config(write(tmp_path, text))
+    assert cfg.job_experiments() == ["shear"]
+    assert cfg.job_runs() == [Path(f"/runs/{r}") for r in ("control", "s1", "s2")]
+    assert cfg.jobs.times == (21600.0, 35400.0)
+    assert cfg.jobs.compare_times == (35400.0,)
+
+
+@pytest.mark.parametrize(
+    "jobs, match",
+    [("{experiments: [nope]}", "no experiment 'nope'"), ("{time: [1]}", "time")],
+)
+def test_jobs_invalid(tmp_path, jobs, match):
+    with pytest.raises(ConfigError, match=match):
+        load_config(write(tmp_path, JOBS_BASE + f"jobs: {jobs}\n"))

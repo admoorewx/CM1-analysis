@@ -52,36 +52,76 @@ def _require(cm1: CM1File, quantity: str) -> tuple[str, ...]:
     return fields
 
 
+# ---------------------------------------------------------------- naming
+# Titles say whether a field is one of CM1's diagnosed near-surface fields
+# (u10/v10, t2, psfc: values at a fixed height, from surface-layer theory) or
+# is read on the lowest model level (k = 0, a grid level some tens of meters
+# up, as are sws and thpert at level 0). The two differ by several m/s in wind.
+# Panel titles put the field on the first line and its source on the second.
+def lowest_level(cm1: CM1File) -> str:
+    """'lowest model level, 50 m': the source of a field read at k = 0, with that level's height."""
+    return f"lowest model level, {cm1.z_km[0] * 1000:.0f} m"
+
+
+def sourced(what: str, source: str) -> str:
+    """Two-line panel title: 'Wind swath' over '(diagnosed 10 m)'."""
+    return f"{what}\n({source})"
+
+
+def capitalized(text: str) -> str:
+    return text[:1].upper() + text[1:]
+
+
 # ------------------------------------------------------------------ wind
 @dataclass(frozen=True)
 class Wind:
     u: np.ndarray
     v: np.ndarray
-    label: str  # e.g. "10-m" or "lowest-level (50 m)", for titles
+    label: str  # "diagnosed 10-m" or "lowest-model-level (50 m)", for running text
+    source: str  # "diagnosed 10 m" or "lowest model level, 50 m", for panel titles
 
     @property
     def speed(self) -> np.ndarray:
         return np.hypot(self.u, self.v)
 
+    def title(self, what: str = "Wind") -> str:
+        """'Wind swath' over '(diagnosed 10 m)'; see :func:`sourced`."""
+        return sourced(what, self.source)
+
+
+def wind_label(cm1: CM1File) -> str:
+    """'diagnosed 10-m' or 'lowest-model-level (50 m)': which wind :func:`low_level_wind` gives."""
+    if _require(cm1, "low_level_wind") == ("u10", "v10"):
+        return "diagnosed 10-m"
+    return f"lowest-model-level ({cm1.z_km[0] * 1000:.0f} m)"
+
+
+def wind_source(cm1: CM1File) -> str:
+    """The same, as the second line of a panel title."""
+    if _require(cm1, "low_level_wind") == ("u10", "v10"):
+        return "diagnosed 10 m"
+    return lowest_level(cm1)
+
 
 def low_level_wind(cm1: CM1File, time: int, window: Window = FULL) -> Wind:
     """10-m wind if the file has it, otherwise the lowest model level on scalar points.
 
-    The label says which, so a figure never calls a lowest-level wind "10-m".
+    The label says which, so a figure never calls a lowest-model-level wind
+    "10-m" or a diagnosed 10-m wind "lowest level".
     """
     ys, xs = window
     fields = _require(cm1, "low_level_wind")
+    names = wind_label(cm1), wind_source(cm1)
     if fields == ("u10", "v10"):
-        return Wind(cm1.read("u10", time, y=ys, x=xs), cm1.read("v10", time, y=ys, x=xs), "10-m")
-    label = f"lowest-level ({cm1.z_km[0] * 1000:.0f} m)"
+        return Wind(cm1.read("u10", time, y=ys, x=xs), cm1.read("v10", time, y=ys, x=xs), *names)
     if fields == ("uinterp", "vinterp"):
         u = cm1.read("uinterp", time, level=0, y=ys, x=xs)
         v = cm1.read("vinterp", time, level=0, y=ys, x=xs)
-        return Wind(u, v, label)
+        return Wind(u, v, *names)
     # Staggered u and v: average the two faces around each scalar point.
     u = cm1.read("u", time, level=0, y=ys, x=_widen(xs, cm1.x_km.size))
     v = cm1.read("v", time, level=0, y=_widen(ys, cm1.y_km.size), x=xs)
-    return Wind(0.5 * (u[:, 1:] + u[:, :-1]), 0.5 * (v[1:, :] + v[:-1, :]), label)
+    return Wind(0.5 * (u[:, 1:] + u[:, :-1]), 0.5 * (v[1:, :] + v[:-1, :]), *names)
 
 
 def _widen(s: slice, n: int) -> slice:
@@ -94,11 +134,11 @@ def _widen(s: slice, n: int) -> slice:
 
 # -------------------------------------------------------------- pressure
 def surface_pressure(cm1: CM1File, time: int, window: Window = FULL) -> tuple[np.ndarray, str]:
-    """Surface pressure in hPa and a label: psfc if written, else the lowest-level prs."""
+    """Surface pressure in hPa and its source: psfc if written, else prs on the lowest model level."""
     ys, xs = window
     if _require(cm1, "surface_pressure") == ("psfc",):
-        return cm1.read("psfc", time, y=ys, x=xs) / 100.0, "Surface"
-    return cm1.read("prs", time, level=0, y=ys, x=xs) / 100.0, "Lowest-level"
+        return cm1.read("psfc", time, y=ys, x=xs) / 100.0, "diagnosed surface"
+    return cm1.read("prs", time, level=0, y=ys, x=xs) / 100.0, lowest_level(cm1)
 
 
 # -------------------------------------------------------------- buoyancy

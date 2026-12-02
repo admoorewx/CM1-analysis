@@ -3,11 +3,14 @@
 Placement (one pass over a run, cached and shared by every cross-section
 plot):
 
-- Row: by default the row through the bow apex, taken as the forward-most
-  point of the largest surface cold pool (lowest-level theta' at or below
-  ``cp_threshold_k``). ``auto_row: max_wind`` uses the row of the strongest
-  low-level wind (smoothed over ``smooth_km``) instead, and ``y_km`` pins
-  the row.
+- Row: fixed for the whole run, at ``y_km`` (the middle of the domain when
+  unset), so sections at different times and in different runs are
+  comparable. ``auto_row`` moves the row with the storm instead: ``apex``
+  takes the row through the bow apex, the forward-most point of the largest
+  surface cold pool (lowest-level theta' at or below ``cp_threshold_k``), and
+  ``max_wind`` the row of the strongest low-level wind (smoothed over
+  ``smooth_km``). Those rows jump from one output to the next, so they are
+  off by default.
 - Window: ``window_km`` wide, with ``trailing_fraction`` of it behind (west
   of) the gust front on that row, or the row's reflectivity peak before a
   cold pool exists. Systems are assumed to move toward +x.
@@ -44,7 +47,7 @@ import numpy as np
 from . import diagnostics
 from .io import CM1File
 
-AUTO_ROWS = ("apex", "max_wind")
+AUTO_ROWS = (None, "apex", "max_wind")  # None: the fixed row y_km
 LEADING_EDGES = ("cold_pool", "reflectivity")
 CACHE_BYTES = 2 * 1024**3
 PLACEMENT_KEYS = (
@@ -83,6 +86,8 @@ def _placements(files: tuple[Path, ...], frozen: tuple) -> dict[tuple[Path, int]
     opt = dict(frozen)
     if opt["auto_row"] not in AUTO_ROWS:
         raise ValueError(f"auto_row must be one of {AUTO_ROWS}, got {opt['auto_row']!r}")
+    if opt["auto_row"] is not None and opt["y_km"] is not None:
+        raise ValueError("y_km fixes the section row and auto_row moves it; set only one")
     if opt["leading_edge"] not in LEADING_EDGES:
         raise ValueError(f"leading_edge must be one of {LEADING_EDGES}, got {opt['leading_edge']!r}")
     rows = []  # (path, time, seconds, j, xs, gust_x_km, edge_x_km)
@@ -143,8 +148,8 @@ def storm_motion(track: Sequence[tuple[float, float | None]], window_s: float) -
 
 
 def _row(cm1: CM1File, t: int, opt: Mapping[str, Any]) -> int:
-    if opt["y_km"] is not None:
-        y = float(opt["y_km"])
+    if opt["auto_row"] is None:
+        y = float(opt["y_km"]) if opt["y_km"] is not None else 0.5 * (cm1.y_km[0] + cm1.y_km[-1])
         if not cm1.y_km[0] <= y <= cm1.y_km[-1]:
             raise ValueError(f"y_km {y:g} is outside the domain ({cm1.y_km[0]:g}-{cm1.y_km[-1]:g} km)")
         return int(np.argmin(np.abs(cm1.y_km - y)))

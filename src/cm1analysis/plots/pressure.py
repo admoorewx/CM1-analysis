@@ -36,7 +36,7 @@ from netCDF4 import Dataset
 
 from ..pipeline import TimeContext
 from ..pressure import REQUIRED, ComputeOptions, compute, stored_options, vforce
-from ..registry import Category, common_options, register
+from ..registry import Category, category_options, common_options, register
 from ._common import time_label
 
 log = logging.getLogger(__name__)
@@ -65,7 +65,7 @@ common_options(
         "recompute": False,  # ignore a cached derived file
         # Figures
         "height_km": 1.0,  # height of the plan views
-        "y_km": None,  # row of the x-z sections; None: the strongest downdraft at height_km
+        "y_km": None,  # row of the x-z sections; None: cross_section's y_km, else the domain middle
         "cref_dbz": 35.0,  # reflectivity contour
         "x_range_km": None,  # [xmin, xmax] of the plots; None: the whole ROI
     },
@@ -81,7 +81,6 @@ DASHED = (0, (4, 3))
 W_LABEL = "w = ±2, 4, 8 m s$^{-1}$ (negative dashed)"
 V_TITLES = ("Dynamic VPGF", "Effective buoyancy $B$", "DVPGF + $B$")
 H_TITLES = ("Dynamic HPGF", "Buoyancy HPGF", "HDPGF + HBPGF", "Model $-\\rho_0^{-1}\\nabla_h p'$")
-VECTOR_COUNT = 22
 
 _FRESH: set[Path] = set()  # derived files computed in this session (so recompute runs once per file)
 
@@ -124,7 +123,7 @@ def vertical_forcing(ctx: TimeContext) -> None:
 
 @register("horizontal_forcing", PRESSURE, requires=list(REQUIRED))
 def horizontal_forcing(ctx: TimeContext) -> None:
-    """HDPGF, HBPGF, their sum and the model's -(1/rho0) grad_h p' (x-component fill, vectors)."""
+    """HDPGF, HBPGF, their sum and the model's -(1/rho0) grad_h p' (x-components)."""
     with Dataset(derived_file(ctx, horizontal=True)) as ds:
         fig = _plot_horizontal_section(ds, ctx) if _is_section(ds) else _plot_horizontal(ds, ctx)
     ctx.save(fig, ctx.seconds)
@@ -210,13 +209,34 @@ def _section_handles(ds, cref_dbz) -> list:
     return handles
 
 
-def _section_row(ds, ctx, y, zf_km) -> int:
-    """Row of the x-z sections: y_km, or the strongest downdraft at the plan height."""
+def section_y_km(ctx) -> tuple[float, str]:
+    """The fixed y of the x-z sections, and where it came from.
+
+    The pressure y_km if set, else the cross_section category's y_km (so the
+    two categories cut the storm along the same row), else the middle of the
+    domain. The row is the same at every time.
+    """
     if ctx.options["y_km"] is not None:
-        return int(np.argmin(np.abs(y - ctx.options["y_km"])))
-    k_plan = int(np.argmin(np.abs(zf_km - ctx.options["height_km"])))
-    w = np.asarray(ds["w"][0, k_plan], dtype=np.float64)
-    return int(np.unravel_index(np.argmin(w), w.shape)[0])
+        return float(ctx.options["y_km"]), "y_km"
+    shared = category_options(Category.CROSS_SECTION, ctx.settings.plot_config.get("cross_section", {}))
+    if shared["y_km"] is not None:
+        return float(shared["y_km"]), "cross_section y_km"
+    y = ctx.cm1.y_km
+    return 0.5 * float(y[0] + y[-1]), "domain middle"
+
+
+def _section_row(ctx, y) -> int:
+    """Row of the derived file's y nearest the fixed section y; the ROI middle if that y is outside it."""
+    target, source = section_y_km(ctx)
+    if not y[0] - 1e-6 <= target <= y[-1] + 1e-6:
+        middle = y.size // 2
+        log.warning(
+            "section y = %g km (%s) is outside the solved region (%g-%g km); using y = %g km. "
+            "Set y_km or roi_km so the row is inside it.",
+            target, source, y[0], y[-1], y[middle],
+        )  # fmt: skip
+        return middle
+    return int(np.argmin(np.abs(y - target)))
 
 
 def _columns(ctx, x):
@@ -262,7 +282,7 @@ def _plot_time(ds, ctx):
     B = np.asarray(ds["B"][0], dtype=np.float64) / FORCE_SCALE
     w = np.asarray(ds["w"][0], dtype=np.float64)
     fields = (dvpgf, B, dvpgf + B)
-    j_section = _section_row(ds, ctx, y, zf_km)
+    j_section = _section_row(ctx, y)
     plan = [f[k_plan] for f in fields]
     section = [f[1 : k_top + 1, j_section, :] for f in fields]
     colors = _colors(_rounded_up(max(np.percentile(np.abs(a), 99.5) for a in plan + section), 0.5))
@@ -353,16 +373,15 @@ H_LABEL = "Eastward (x) acceleration ($10^{-2}$ m s$^{-2}$)"
 
 
 def _horizontal_fields(ds):
-    """(x, y) components at cell centers for the four columns; None where the model p' is absent."""
+    """x-components at cell centers for the four columns; None where the model p' is absent."""
 
     def centers(name):
         fx = np.asarray(ds[f"{name}_x"][0], dtype=np.float64)
-        fy = np.asarray(ds[f"{name}_y"][0], dtype=np.float64)
-        return 0.5 * (fx[..., 1:] + fx[..., :-1]) / FORCE_SCALE, 0.5 * (fy[:, 1:] + fy[:, :-1]) / FORCE_SCALE
+        return 0.5 * (fx[..., 1:] + fx[..., :-1]) / FORCE_SCALE
 
     d, b = centers("hdpgf"), centers("hbpgf")
     model = centers("model_hpgf") if "model_hpgf_x" in ds.variables else None
-    return [d, b, (d[0] + b[0], d[1] + b[1]), model]
+    return [d, b, d + b, model]
 
 
 def _h_limit(arrays):
@@ -382,29 +401,22 @@ def _w_centers(w):
 
 
 def _plot_horizontal(ds, ctx):
-    """Plan views (fill: x-component, arrows: vector) and x-z sections of the horizontal forces."""
+    """Plan views and x-z sections of the x-components of the horizontal forces."""
     fonts, opts = ctx.fonts, ctx.options
     face_dims = ds["dvpgf"].dimensions
     x, y, zf_km = _km(ds, face_dims[3]), _km(ds, face_dims[2]), _km(ds, face_dims[1])
     zc_km = _km(ds, ds["hdpgf_x"].dimensions[1])
     k_top = int(ds.kmax_face)  # cell centers below face kmax
     k_plan = int(np.argmin(np.abs(zc_km - opts["height_km"])))
-    j_section = _section_row(ds, ctx, y, zf_km)
+    j_section = _section_row(ctx, y)
     fields = _horizontal_fields(ds)
 
-    plan = [None if f is None else (f[0][k_plan], f[1][k_plan]) for f in fields]
-    section = [None if f is None else f[0][:k_top, j_section, :] for f in fields]
-    colors = _colors(_h_limit([p[0] for p in plan if p is not None] + section))
+    plan = [None if f is None else f[k_plan] for f in fields]
+    section = [None if f is None else f[:k_top, j_section, :] for f in fields]
+    colors = _colors(_h_limit(plan + section))
     cref = np.asarray(ds["cref"][0], dtype=np.float64) if "cref" in ds.variables else None
     w = np.asarray(ds["w"][0], dtype=np.float64)
     w_plan = w[int(np.argmin(np.abs(zf_km - zc_km[k_plan])))]
-
-    stride = max(1, max(x.size, y.size) // VECTOR_COUNT)
-    sample = (slice(stride // 2, None, stride), slice(stride // 2, None, stride))
-    speeds = np.concatenate([np.hypot(*p).ravel() for p in plan if p is not None])
-    speeds = speeds[np.isfinite(speeds)]
-    vector_speed = _rounded_up(np.percentile(speeds, 90), 0.5) if speeds.size else 1.0
-    spacing = stride * (x[1] - x[0]) if x.size > 1 else 1.0
 
     fig = plt.figure(figsize=(23, 11.5), layout="constrained")
     grid = fig.add_gridspec(2, 4, height_ratios=[1.0, 0.75])
@@ -412,28 +424,13 @@ def _plot_horizontal(ds, ctx):
     for ax in top_axes[1:]:
         ax.sharex(top_axes[0])
         ax.sharey(top_axes[0])
-    mesh = vectors = None
+    mesh = None
     for ax, field, title in zip(top_axes, plan, H_TITLES, strict=True):
         title = f"{title}, z = {zc_km[k_plan]:.2f} km"
         if field is None:
             _empty_panel(ax, title, fonts)
             continue
-        mesh = ax.pcolormesh(x, y, field[0], **colors)
-        vectors = ax.quiver(
-            x[sample[1]],
-            y[sample[0]],
-            field[0][sample],
-            field[1][sample],
-            color=INK,
-            pivot="mid",
-            width=0.003,
-            headwidth=3.5,
-            headlength=4,
-            headaxislength=3.5,
-            angles="xy",
-            scale_units="xy",
-            scale=vector_speed / spacing,
-        )
+        mesh = ax.pcolormesh(x, y, field, **colors)
         ax.contour(x, y, w_plan, levels=W_LEVELS, colors=W_COLOR, linewidths=0.5)
         if cref is not None and np.nanmax(cref) >= opts["cref_dbz"]:
             ax.contour(x, y, cref, levels=[opts["cref_dbz"]], colors=CREF_COLOR, linewidths=0.7)
@@ -445,18 +442,6 @@ def _plot_horizontal(ds, ctx):
     _label(top_axes[0], fonts, y="y (km)")
     if opts["x_range_km"] is not None:
         top_axes[0].set_xlim(*opts["x_range_km"])
-    if vectors is not None:
-        top_axes[-1].quiverkey(
-            vectors,
-            0.80,
-            1.12,
-            vector_speed,
-            f"{vector_speed:g} $\\times 10^{{-2}}$ m s$^{{-2}}$",
-            labelpos="E",
-            color=INK,
-            labelcolor=INK,
-            fontproperties={"size": fonts["tick"]},
-        )
 
     bottom_axes = [fig.add_subplot(grid[1, n], sharex=top_axes[n]) for n in range(4)]
     for ax in bottom_axes[1:]:
@@ -490,7 +475,7 @@ def _plot_horizontal_section(ds, ctx):
     z = zc_km[:k_top]
     columns = _columns(ctx, x)
     x = x[columns]
-    fields = [None if f is None else f[0][:k_top, 0][:, columns] for f in _horizontal_fields(ds)]
+    fields = [None if f is None else f[:k_top, 0][:, columns] for f in _horizontal_fields(ds)]
     w = _w_centers(np.asarray(ds["w"][0], dtype=np.float64)[:, 0][:, columns])[:k_top]
     colors = _colors(_h_limit(fields))
 

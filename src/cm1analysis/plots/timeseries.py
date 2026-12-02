@@ -14,6 +14,19 @@ domain extremes), plus three metrics from the momentum-transport papers:
   below ``lead_depth_km``; Mahoney et al. (2009, Fig. 7) compare it with the
   system speed. Needs a full 3-D read of u per time.
 
+Section means (``flux_up_<q>``, ``flux_down_<q>``, ``cooling_<term>``, each
+also ``_total``) average over exactly the slice the cross-section plots draw:
+the placed window, the band of rows across the line and the levels up to the
+``cross_section`` ``top_km``. Points are weighted by their layer thickness, so
+the stretched vertical grid does not overweight the lowest levels. The
+hydrometeor mass flux is rho q w (g m-2 s-1, transport by the air motion only,
+as in ``hydrometeor_flux_section``); its upward and downward parts are the
+positive and negative values summed over the slice and divided by every point
+in it, so upward + downward is the net mean flux. Cooling is minus the mean of
+CM1's ``cbud*`` terms, in K h-1 (positive cools). ``section_fluxes`` and
+``section_cooling`` draw them for one run, ``compare_section_*`` for every run
+of an experiment.
+
 All metrics are computed in one pass per run, reading each field once, and
 shared by every timeseries plot. Each figure is written with a CSV of its
 values. Times come from the files' own ``time`` variable. ``extent_km``
@@ -32,11 +45,15 @@ from typing import Any
 
 import matplotlib.pyplot as plt
 import numpy as np
+from matplotlib.lines import Line2D
 
+from .. import diagnostics
 from ..io import CM1File
 from ..pipeline import ExperimentContext, Frame, RunContext, RunInput, window_for
 from ..registry import Category, Scope, category_options, common_options, register, satisfied
 from ..sections import PLACEMENT_KEYS, Placement, Section, placements
+from ._common import SPECIES_NAMES
+from .cross_section import COOLING_TERMS
 
 log = logging.getLogger(__name__)
 TIMESERIES = Category.TIMESERIES
@@ -106,19 +123,19 @@ def _cold_pool_wind(f: Frame, place: Placement, opt) -> float:
 
 METRICS: dict[str, Metric] = {
     "max_sws": Metric(
-        "Maximum lowest-level wind speed (sws)",
+        "Maximum wind speed on the {lowest} since previous output (CM1 sws)",
         "Wind speed (m s$^{-1}$)",
         ("sws",),
         lambda f, p, o: _nanmax(f.read("sws")),
     ),
     "max_wind": Metric(
-        "Maximum low-level wind speed",
+        "Maximum {wind} wind speed",
         "Wind speed (m s$^{-1}$)",
         ("low_level_wind",),
         lambda f, p, o: _nanmax(f.wind().speed),
     ),
     "min_thpert": Metric(
-        r"Minimum lowest-level $\theta'$",
+        r"Minimum $\theta'$ on the {lowest}",
         r"$\theta'$ (K)",
         ("thpert",),
         lambda f, p, o: _nanmin(f.read("thpert", level=0)),
@@ -133,7 +150,7 @@ METRICS: dict[str, Metric] = {
         "System speed $c_x$", "Speed (m s$^{-1}$)", ("thpert", "cref"), _system_speed, placed=True
     ),
     "severe_coverage": Metric(
-        "Severe low-level wind coverage",
+        "Severe {wind} wind coverage",
         "Share of storm area (%)",
         ("low_level_wind", "cref"),
         _severe_coverage,
@@ -146,6 +163,100 @@ METRICS: dict[str, Metric] = {
         placed=True,
     ),
 }
+
+
+# ----------------------------------------------------------- section means
+HYDROMETEORS = ("qc", "qr", "qi", "qs", "qg", "qhl", "qh")
+SECTION_KEYS = (*PLACEMENT_KEYS, "average_km", "top_km")
+FLUX_UNITS = "g m$^{-2}$ s$^{-1}$"
+_SLICE: dict[tuple, dict[str, float]] = {}  # the last frame's section means, per group
+
+
+def _weighted_mean(values: np.ndarray, dz: np.ndarray) -> float:
+    """Mean of a (nz, nrows, nx) array over its finite points, each weighted by its layer thickness."""
+    weights = np.broadcast_to(dz[:, None, None], values.shape)
+    ok = np.isfinite(values)
+    total = weights[ok].sum()
+    return float((values[ok] * weights[ok]).sum() / total) if total > 0 else float("nan")
+
+
+def _flux_means(sec: Section, dz: np.ndarray) -> dict[str, float]:
+    species = [q for q in HYDROMETEORS if sec.cm1.has(q)]
+    rho_w = 1000.0 * sec.density_band() * sec.w_band()  # g m-2 s-1 per (kg/kg); row by row, then averaged
+    out: dict[str, float] = {}
+    total = None
+    for q in species:
+        flux = rho_w * sec.band(q)
+        out[f"flux_up_{q}"] = _weighted_mean(np.where(flux > 0, flux, 0.0), dz)
+        out[f"flux_down_{q}"] = _weighted_mean(np.where(flux < 0, flux, 0.0), dz)
+        total = flux if total is None else total + flux
+    if total is not None:
+        out["flux_up_total"] = _weighted_mean(np.where(total > 0, total, 0.0), dz)
+        out["flux_down_total"] = _weighted_mean(np.where(total < 0, total, 0.0), dz)
+    return out
+
+
+def _cooling_means(sec: Section, dz: np.ndarray) -> dict[str, float]:
+    terms = [t for t in COOLING_TERMS if sec.cm1.has(t)]
+    out = {f"cooling_{t}": -3600.0 * _weighted_mean(sec.band(t).astype(np.float64), dz) for t in terms}
+    if terms:
+        out["cooling_total"] = sum(out[f"cooling_{t}"] for t in terms)
+    return out
+
+
+def _slice_means(f: Frame, place: Placement, opt, group: str) -> dict[str, float]:
+    """Section means of one group ("flux" or "cooling") at one time, computed once for all its metrics."""
+    s = opt["section"]
+    key = (
+        group,
+        str(f.cm1.path),
+        f.time,
+        place.j,
+        place.xs.start,
+        place.xs.stop,
+        s["top_km"],
+        s["average_km"],
+    )
+    if key not in _SLICE:
+        for old in [k for k in _SLICE if k[0] == group]:
+            del _SLICE[old]
+        sec = Section(f.cm1, place, s["top_km"], s["average_km"])
+        dz = np.diff(f.cm1.zf_km)[: sec.ktop]
+        _SLICE[key] = (_flux_means if group == "flux" else _cooling_means)(sec, dz)
+    return _SLICE[key]
+
+
+def _slice_metric(name: str, group: str):
+    return lambda f, place, opt: _slice_means(f, place, opt, group).get(name, float("nan"))
+
+
+_PLACED = ("thpert", "cref")
+FLUX_REQUIRES = [*_PLACED, "air_density", "w_scalar", HYDROMETEORS]
+COOLING_REQUIRES = [*_PLACED, tuple(COOLING_TERMS)]
+FLUX_METRICS: list[str] = []
+COOLING_METRICS: list[str] = []
+for _q in (*HYDROMETEORS, "total"):
+    _what = "all hydrometeors" if _q == "total" else f"{SPECIES_NAMES.get(_q, _q).lower()} ({_q})"
+    for _dir in ("up", "down"):
+        _name = f"flux_{_dir}_{_q}"
+        METRICS[_name] = Metric(
+            f"Section-mean {_dir}ward mass flux of {_what}",
+            f"Mass flux ({FLUX_UNITS})",
+            tuple(FLUX_REQUIRES[:-1]) + ((HYDROMETEORS if _q == "total" else _q),),
+            _slice_metric(_name, "flux"),
+            placed=True,
+        )
+        FLUX_METRICS.append(_name)
+for _t in (*COOLING_TERMS, "total"):
+    _name = f"cooling_{_t}"
+    METRICS[_name] = Metric(
+        "Section-mean " + ("total microphysical cooling" if _t == "total" else COOLING_TERMS[_t][0].lower()),
+        "Cooling rate (K h$^{-1}$)",
+        (*_PLACED, tuple(COOLING_TERMS) if _t == "total" else _t),
+        _slice_metric(_name, "cooling"),
+        placed=True,
+    )
+    COOLING_METRICS.append(_name)
 
 
 # ------------------------------------------------------------- computation
@@ -173,7 +284,7 @@ def series(run: RunInput, metrics: Sequence[str], opt: Mapping[str, Any]) -> Ser
     extent = None if opt.get("extent_km") is None else tuple(float(v) for v in opt["extent_km"])
     keys = ("severe_mps", "storm_dbz", "lead_extent_km", "lead_depth_km")
     scalars = tuple((k, opt.get(k)) for k in keys)
-    section = tuple((k, _freeze(opt.get("section", {}).get(k))) for k in (*PLACEMENT_KEYS, "average_km"))
+    section = tuple((k, _freeze(opt.get("section", {}).get(k))) for k in SECTION_KEYS)
     return _series(tuple(run.files), tuple(metrics), extent, scalars, section)
 
 
@@ -235,6 +346,16 @@ def _style_axes(ax, ctx, ylabel: str, xlabel: bool = True) -> None:
     ax.grid(True, alpha=0.3)
 
 
+def metric_title(metric: Metric, run: RunInput) -> str:
+    """The metric's title, saying whether its wind is diagnosed (10-m) or on the lowest model level."""
+    title = metric.title
+    with CM1File(run.files[0]) as cm1:
+        if "{wind}" in title and satisfied(cm1, "low_level_wind"):
+            title = title.replace("{wind}", diagnostics.wind_label(cm1))
+        title = title.replace("{lowest}", f"lowest model level ({cm1.z_km[0] * 1000:.0f} m)")
+    return diagnostics.capitalized(title.replace("{wind}", "low-level"))
+
+
 ANY_METRIC = [("sws", "low_level_wind", "thpert", "sus")]
 
 
@@ -252,7 +373,7 @@ def timeseries(ctx: RunContext) -> None:
     for n, (ax, name) in enumerate(zip(axs[:, 0], names, strict=True)):
         metric = METRICS[name]
         ax.plot(_hours(data.times), data.values[name], color=ctx.run.color, lw=1.6)
-        ax.set_title(metric.title, fontsize=ctx.fonts["title"])
+        ax.set_title(metric_title(metric, ctx.run), fontsize=ctx.fonts["title"])
         _style_axes(ax, ctx, metric.ylabel, xlabel=n == len(names) - 1)
     fig.suptitle(ctx.run.display_name, fontsize=ctx.fonts["suptitle"])
     png = ctx.save(fig)
@@ -339,8 +460,117 @@ def compare_timeseries(ctx: ExperimentContext) -> None:
             col = np.full(all_times.size, np.nan)
             col[np.searchsorted(all_times, d.times)] = d.values[name]
             columns[run.name] = col
-        ax.set_title(f"{ctx.tag}: {metric.title}", fontsize=ctx.fonts["title"])
+        ax.set_title(f"{ctx.tag}: {metric_title(metric, have[0])}", fontsize=ctx.fonts["title"])
         _style_axes(ax, ctx, metric.ylabel)
         ax.legend(fontsize=ctx.fonts["legend"])
         png = ctx.save(fig, suffix=name)
         write_csv(png.with_suffix(".csv"), columns, all_times)
+
+
+# ------------------------------------------------------ section-mean panels
+def _available_metrics(run: RunInput, names: Sequence[str]) -> list[str]:
+    with CM1File(run.files[0]) as cm1:
+        return [m for m in names if _available(cm1, METRICS[m])]
+
+
+def _slice_note(opt: Mapping[str, Any]) -> str:
+    s = opt["section"]
+    return (
+        f"Mean over the cross-section slice: {s['window_km']:g} km along the line, "
+        f"{s['average_km']:g} km across it, 0-{s['top_km']:g} km AGL (thickness-weighted)"
+    )
+
+
+def _section_panels(ctx, runs: Sequence[RunInput], group: str) -> None:
+    """The total, then a panel per species or term; a line per run (upward solid, downward dashed)."""
+    flux = group == "flux"
+    opt = metric_options(ctx)
+    names = FLUX_METRICS if flux else COOLING_METRICS
+    data = {run.name: series(run, _available_metrics(run, names), opt) for run in runs}
+    keys = ["total", *HYDROMETEORS] if flux else ["total", *COOLING_TERMS]
+    panels = []  # (title, [(metric, linestyle)])
+    for key in keys:
+        if flux:
+            lines = [(f"flux_up_{key}", "-"), (f"flux_down_{key}", "--")]
+            title = "All hydrometeors" if key == "total" else f"{SPECIES_NAMES.get(key, key)} ({key})"
+        else:
+            lines = [(f"cooling_{key}", "-")]
+            title = "Total (all terms)" if key == "total" else COOLING_TERMS[key][0]
+        if any(m in d.values for d in data.values() for m, _ in lines):
+            panels.append((title, lines))
+    if not panels:
+        raise ValueError(f"no run has the fields for section-mean {'fluxes' if flux else 'cooling'}")
+
+    ncols = 2 if len(panels) > 3 else 1
+    nrows = -(-len(panels) // ncols)
+    fig, axs = plt.subplots(
+        nrows, ncols, figsize=(8 * ncols, 3.2 * nrows + 1.0), sharex=True, layout="constrained", squeeze=False
+    )
+    all_times = np.unique(np.concatenate([d.times for d in data.values()]))
+    columns: dict[str, np.ndarray] = {}
+    for n, (ax, (title, lines)) in enumerate(zip(axs.flat, panels, strict=False)):
+        for run in runs:
+            d = data[run.name]
+            for metric, ls in lines:
+                if metric not in d.values:
+                    continue
+                ax.plot(_hours(d.times), d.values[metric], color=run.color, ls=ls, lw=1.6)
+                col = np.full(all_times.size, np.nan)
+                col[np.searchsorted(all_times, d.times)] = d.values[metric]
+                columns[metric if len(runs) == 1 else f"{run.name}:{metric}"] = col
+        if flux:
+            ax.axhline(0.0, color="0.5", lw=0.8)
+        ax.set_title(title, fontsize=ctx.fonts["title"])
+        last_row = n + ncols >= len(panels)  # lowest panel of its column
+        _style_axes(ax, ctx, f"Mass flux ({FLUX_UNITS})" if flux else "Cooling (K h$^{-1}$)", xlabel=last_row)
+        if last_row:
+            ax.tick_params(labelbottom=True)
+    for ax in axs.flat[len(panels) :]:
+        ax.set_visible(False)
+
+    handles = (
+        [Line2D([], [], color=run.color, lw=1.6, label=run.display_name) for run in runs]
+        if len(runs) > 1
+        else []
+    )
+    if flux:
+        handles += [
+            Line2D([], [], color="0.3", lw=1.6, ls="-", label="Upward"),
+            Line2D([], [], color="0.3", lw=1.6, ls="--", label="Downward"),
+        ]
+    if handles:
+        fig.legend(
+            handles=handles,
+            loc="outside lower center",
+            ncols=min(len(handles), 6),
+            fontsize=ctx.fonts["legend"],
+        )
+    what = "Hydrometeor vertical mass flux" if flux else "Microphysical cooling (positive cools)"
+    who = runs[0].display_name if len(runs) == 1 else ctx.tag
+    fig.suptitle(f"{who}: {what}\n{_slice_note(opt)}", fontsize=ctx.fonts["suptitle"])
+    png = ctx.save(fig)
+    write_csv(png.with_suffix(".csv"), columns, all_times)
+
+
+@register("section_fluxes", TIMESERIES, scope=Scope.RUN, requires=FLUX_REQUIRES)
+def section_fluxes(ctx: RunContext) -> None:
+    """Upward (solid) and downward (dashed) hydrometeor mass flux, mean over the cross-section slice."""
+    _section_panels(ctx, (ctx.run,), "flux")
+
+
+@register("section_cooling", TIMESERIES, scope=Scope.RUN, requires=COOLING_REQUIRES)
+def section_cooling(ctx: RunContext) -> None:
+    """Microphysical cooling of each cbud term and their total, mean over the cross-section slice."""
+    _section_panels(ctx, (ctx.run,), "cooling")
+
+
+@register("compare_section_fluxes", TIMESERIES, scope=Scope.EXPERIMENT, requires=FLUX_REQUIRES)
+def compare_section_fluxes(ctx: ExperimentContext) -> None:
+    """Section-mean upward (solid) and downward (dashed) mass flux, a line per run, a panel per species."""
+    _section_panels(ctx, ctx.all_runs, "flux")
+
+
+@register("compare_section_cooling", TIMESERIES, scope=Scope.EXPERIMENT, requires=COOLING_REQUIRES)
+def compare_section_cooling(ctx: ExperimentContext) -> None:
+    """Section-mean cooling, a line per run, a panel per cbud term plus the total."""
+    _section_panels(ctx, ctx.all_runs, "cooling")

@@ -49,7 +49,8 @@ def test_low_level_wind_prefers_10m(tmp_path):
     set_fields(path, u10=3.0, v10=4.0, uinterp=1.0, vinterp=1.0)
     with CM1File(path) as cm1:
         wind = diagnostics.low_level_wind(cm1, 0)
-    assert wind.label == "10-m"
+    assert wind.label == "diagnosed 10-m"
+    assert wind.title("Wind swath") == "Wind swath\n(diagnosed 10 m)"
     np.testing.assert_allclose(wind.speed, 5.0)
 
 
@@ -57,7 +58,8 @@ def test_low_level_wind_falls_back_to_lowest_level(tmp_path):
     path = write_cm1_file(tmp_path / "w.nc", fields=("uinterp", "vinterp"))
     with CM1File(path) as cm1:
         wind = diagnostics.low_level_wind(cm1, 0)
-        assert wind.label.startswith("lowest-level (200 m")
+        assert wind.label.startswith("lowest-model-level (200 m")
+        assert wind.source == "lowest model level, 200 m"
         np.testing.assert_array_equal(wind.u, cm1.read("uinterp", level=0))
 
 
@@ -88,7 +90,7 @@ def test_surface_pressure_falls_back_to_lowest_level(tmp_path):
     with CM1File(path) as cm1:
         p, which = diagnostics.surface_pressure(cm1, 0)
         np.testing.assert_allclose(p, cm1.read("prs", level=0) / 100.0)
-    assert which == "Lowest-level"
+    assert which == "lowest model level, 200 m"
 
 
 def test_column_reduce_matches_full_read(tmp_path):

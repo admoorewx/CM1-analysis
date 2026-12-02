@@ -175,3 +175,35 @@ def test_comparison_without_reference_fails_clearly(experiment, tmp_path, capsys
     args = ["run", "planar", "-c", str(experiment), "-e", "lapse_rate", "--plots", "swath_diff"]
     assert cli.main(args) == 1
     assert "needs a reference run" in capsys.readouterr().out
+
+
+def test_history_plots_use_the_full_domain(experiment, run_dir, tmp_path, monkeypatch):
+    """extent_km zooms the per-time plots; swaths and comparisons keep the whole domain."""
+    from cm1analysis.plots import planar
+
+    drawn = {}
+    real = planar.planview
+
+    def spy(ax, x, y, *args, **kwargs):
+        drawn.setdefault(ax.figure, (x.size, y.size))
+        return real(ax, x, y, *args, **kwargs)
+
+    monkeypatch.setattr(planar, "planview", spy)
+    zoom = "plots:\n  planar:\n    extent_km: [0.5, 2.0, 0.5, 2.0]\n"
+    cfg = tmp_path / "zoom.yaml"
+    cfg.write_text(f"output_dir: {tmp_path / 'zoom'}\ndpi: 40\n{zoom}")
+    for plot, full in (("cref", False), ("wind_swath", True)):
+        drawn.clear()
+        assert cli.main(["run", "planar", str(run_dir), "-c", str(cfg), "--plots", plot, "--times", "0"]) == 0
+        assert (next(iter(drawn.values())) == (8, 6)) is full  # the synthetic grid is 8 x 6
+
+    experiment.write_text(experiment.read_text() + zoom)
+    drawn.clear()
+    args = ["run", "planar", "-c", str(experiment), "-e", "lapse_rate", "--plots", "compare", "--times", "0"]
+    assert cli.main(args) == 0
+    assert set(drawn.values()) == {(8, 6)}
+
+    experiment.write_text(experiment.read_text() + "    history_extent_km: [0.5, 2.0, 0.5, 2.0]\n")
+    drawn.clear()
+    assert cli.main(args) == 0
+    assert (8, 6) not in set(drawn.values())

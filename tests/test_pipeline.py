@@ -115,3 +115,79 @@ def test_experiment_common_times(clean_registry, tmp_path):
     assert not report.failures
     assert seen == {"runs": ["ctl", "exp"], "times": [0.0, 3600.0]}
     assert DX_KM == 0.5
+
+
+def test_skip_existing_resumes_per_time_plots(clean_registry, tmp_path):
+    import matplotlib.pyplot as plt
+
+    calls, fail = [], {3600.0}
+
+    @clean_registry.register("snap", "planar", options={"heights_km": [0.0, 1.0]})
+    def snap(ctx):
+        calls.append(ctx.seconds)
+        if ctx.seconds in fail:
+            raise RuntimeError("killed")  # stands in for a job that ran out of time
+        for h in ctx.options["heights_km"]:
+            fig, _ = plt.subplots()
+            ctx.save(fig, ctx.seconds, suffix=f"z{h:g}km")
+
+    run = RunInput("ctl", tuple(write_run(tmp_path / "ctl", ntimes=3)))
+    first = run_plots(run, registry.plots("planar"), _settings(tmp_path))
+    assert len(first.failures) == 1 and len(first.written) == 4
+    outdir = tmp_path / "out" / "ctl" / "planar" / "snap"
+    assert sorted(p.name for p in (outdir / ".done").iterdir()) == ["000000s.json", "007200s.json"]
+    assert not list(outdir.glob("*.tmp"))
+
+    calls.clear()
+    fail.clear()
+    again = run_plots(run, registry.plots("planar"), _settings(tmp_path, skip_existing=True))
+    assert calls == [3600.0] and again.up_to_date == 2 and not again.failures
+    assert len(again.written) == 2
+
+    # A deleted figure, or a changed option, makes that time run again.
+    (outdir / "snap_ctl_z1km_000000s.png").unlink()
+    calls.clear()
+    run_plots(run, registry.plots("planar"), _settings(tmp_path, skip_existing=True))
+    assert calls == [0.0]
+    calls.clear()
+    changed = _settings(tmp_path, skip_existing=True, plot_config={"planar": {"snap": {"heights_km": [2.0]}}})
+    run_plots(run, registry.plots("planar"), changed)
+    assert calls == [0.0, 3600.0, 7200.0]
+
+    # Without the flag everything is redrawn.
+    calls.clear()
+    run_plots(run, registry.plots("planar"), _settings(tmp_path))
+    assert calls == [0.0, 3600.0, 7200.0]
+
+
+def test_skip_existing_run_and_experiment_plots(clean_registry, tmp_path):
+    import matplotlib.pyplot as plt
+
+    calls = []
+
+    @clean_registry.register("whole", "planar", scope=Scope.RUN)
+    def whole(ctx):
+        calls.append("run")
+        ctx.save(plt.subplots()[0])
+
+    @clean_registry.register("cmp", "planar", scope=Scope.EXPERIMENT)
+    def cmp(ctx):
+        calls.append("experiment")
+        ctx.save(plt.subplots()[0])
+
+    ref = RunInput("ctl", tuple(write_run(tmp_path / "ctl", ntimes=3)))
+    exp = RunInput("exp", tuple(write_run(tmp_path / "exp", ntimes=2)))
+    specs = registry.plots("planar")
+    settings = _settings(tmp_path, skip_existing=True)
+    for _ in range(2):
+        run_plots(ref, specs, settings)
+        run_experiment("group", [exp], specs, settings, reference=ref)
+    assert calls == ["run", "experiment"]
+
+    # A different times selection, or a new output file, means the plot is redone.
+    run_plots(ref, specs, _settings(tmp_path, skip_existing=True, times=(3600.0,)))
+    assert calls[-1] == "run" and len(calls) == 3
+    write_run(tmp_path / "exp", ntimes=3)
+    grown = RunInput("exp", tuple(sorted((tmp_path / "exp").glob("cm1out_*.nc"))))
+    run_experiment("group", [grown], specs, settings, reference=ref)
+    assert calls[-1] == "experiment" and len(calls) == 4
