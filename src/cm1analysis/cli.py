@@ -37,6 +37,18 @@ def main(argv: Sequence[str] | None = None) -> int:
     lst.add_argument("--category", choices=[str(c) for c in registry.Category])
     lst.set_defaults(func=_list)
 
+    cfg = sub.add_parser(
+        "config",
+        help="print a value from a config for job scripts",
+        description="Print one value from a config's jobs block, for shell scripts: "
+        "experiments (space-separated groups), runs (run directories, one per line, the "
+        "reference first), reference (its run directory), times and compare-times "
+        "(comma-separated, empty for every time).",
+    )
+    cfg.add_argument("config", type=Path, help="YAML config")
+    cfg.add_argument("key", choices=["experiments", "runs", "reference", "times", "compare-times"])
+    cfg.set_defaults(func=_config)
+
     run = sub.add_parser(
         "run",
         help="make the plots of one category",
@@ -59,6 +71,12 @@ def main(argv: Sequence[str] | None = None) -> int:
     )
     run.add_argument("--times", help="comma-separated output times in seconds (default: all)")
     run.add_argument("--dpi", type=int, help="figure resolution (overrides config; default 200)")
+    run.add_argument(
+        "--skip-existing",
+        action="store_true",
+        help="don't redo a plot (per time, or per run/experiment) that an earlier job finished with the "
+        "same options and whose figures all still exist; for resubmitting jobs that ran out of time",
+    )
     run.set_defaults(func=_run)
 
     args = parser.parse_args(argv)
@@ -96,6 +114,7 @@ def _run(args: argparse.Namespace) -> int:
         fonts=fonts,
         plot_config=config.plots if config else {},
         times=tuple(float(t) for t in args.times.split(",")) if args.times else None,
+        skip_existing=args.skip_existing,
     )
     pattern = config.file_pattern if config else DEFAULT_PATTERN
 
@@ -150,12 +169,33 @@ def _select(category: str, names: str | None, scopes: str) -> list[registry.Plot
 
 def _summarize(report: Report) -> int:
     print(f"\n{len(report.written)} figure(s) written", end="")
+    if report.up_to_date:
+        print(f", {report.up_to_date} plot call(s) already up to date", end="")
     print(f", {len(report.skipped)} plot(s) skipped, {len(report.failures)} failure(s)")
     for name, unmet in report.skipped.items():
         print(f"  skipped {name}: needs {', '.join(unmet)}")
     for name, where, error in report.failures:
         print(f"  FAILED  {name} ({where}): {error}")
     return 1 if report.failures else 0
+
+
+# --------------------------------------------------------------- config
+def _config(args: argparse.Namespace) -> int:
+    config = load_config(args.config)
+    jobs = config.jobs
+    if args.key == "experiments":
+        print(" ".join(config.job_experiments()))
+    elif args.key == "runs":
+        print("\n".join(str(p) for p in config.job_runs()))
+    elif args.key == "reference":
+        ref = config.reference_run()
+        if ref is None:
+            raise ConfigError(f"{args.config}: no 'reference' run")
+        print(ref.path)
+    else:
+        times = jobs.times if args.key == "times" or jobs.compare_times is None else jobs.compare_times
+        print(",".join(f"{t:g}" for t in times))
+    return 0
 
 
 # ------------------------------------------------------------ inventory

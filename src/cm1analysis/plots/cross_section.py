@@ -43,8 +43,8 @@ SECTION = Category.CROSS_SECTION
 common_options(
     SECTION,
     {
-        "y_km": None,  # pin the section row; None places it automatically (auto_row)
-        "auto_row": "apex",  # "apex" (forward-most cold pool point) or "max_wind"
+        "y_km": None,  # row of every section; None: the middle of the domain
+        "auto_row": None,  # move the row with the storm instead: "apex" or "max_wind"
         "window_km": 100.0,  # section length
         "trailing_fraction": 0.75,  # share of the window behind the gust front
         "top_km": 12.0,
@@ -148,7 +148,7 @@ def _plan_updraft(ax, fig, ctx, sec: Section, window) -> None:
         data, style, title = sec.cm1.read("cpc", t, y=ys, x=xs), FIELD_STYLES["cpc"], "Cold pool intensity"
     else:
         wind = diagnostics.low_level_wind(sec.cm1, t, window)
-        data, style, title = wind.speed, FIELD_STYLES["wind"], f"{wind.label} wind"
+        data, style, title = wind.speed, FIELD_STYLES["wind"], wind.title()
     _plan_field(ax, fig, ctx, sec, window, data, style, title)
 
 
@@ -346,9 +346,16 @@ def buoyancy_section(ctx: RunContext) -> None:
         _vectors(ax, ctx, sec)
         twin = ax.twinx()
         twin.plot(sec.x, sec.surface("th"), color="0.25", lw=1.5)
-        twin.set_ylabel(r"Lowest-level $\theta$ (K)", fontsize=ctx.fonts["axis_label"], color="0.25")
+        lowest = f"{sec.cm1.z_km[0] * 1000:.0f} m"
+        twin.set_ylabel(
+            rf"$\theta$ at lowest model level, {lowest} (K)", fontsize=ctx.fonts["axis_label"], color="0.25"
+        )
         twin.tick_params(labelsize=ctx.fonts["tick"])
-        handles.append(Line2D([], [], color="0.25", lw=1.5, label=r"Lowest-level $\theta$ (right axis)"))
+        handles.append(
+            Line2D(
+                [], [], color="0.25", lw=1.5, label=rf"$\theta$ at lowest model level, {lowest} (right axis)"
+            )
+        )
         _finish_section(ax, ctx, sec, "Buoyancy", handles)
         _suptitle(fig, ctx, sec)
         ctx.save(fig, sec.seconds)

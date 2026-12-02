@@ -160,3 +160,73 @@ def test_speed_vs_cold_pool_wind_plot(tmp_path):
     png = out / "run" / "timeseries" / "speed_vs_cold_pool_wind" / "speed_vs_cold_pool_wind_run.png"
     rows = list(csv.reader(png.with_suffix(".csv").open()))
     assert rows[0] == ["time_s", "system_speed", "cold_pool_wind"] and len(rows) == 4
+
+
+def _microphysics_storm(directory, ntimes=3):
+    """The moving storm with rho = 1, rain only (1 g/kg), w = -3 m/s on the lowest two levels and +2 above,
+    and constant cooling terms."""
+    from netCDF4 import Dataset
+    from test_sections import write_moving_storm
+
+    files = write_moving_storm(directory, ntimes=ntimes)
+    for path in files:
+        with Dataset(path, "a") as ds:
+            shape = ds["thpert"].shape
+            rho = ds.createVariable("rho", "f4", ("time", "nk", "nj", "ni"))
+            rho.units = "kg/m^3"
+            rho[:] = 1.0
+            for q in ("qc", "qi", "qs", "qg", "qhl"):
+                ds[q][:] = 0.0
+            ds["qr"][:] = 1e-3
+            w = np.full(shape, 2.0, "f4")
+            w[:, :2] = -3.0
+            ds["winterp"][:] = w
+            ds["cbudevp"][:] = -0.001
+            ds["cbudmltg"][:] = -0.002
+    return files
+
+
+def test_section_means_of_flux_and_cooling(tmp_path):
+    files = _microphysics_storm(tmp_path / "run")
+    names = ["flux_up_qr", "flux_down_qr", "flux_up_total", "flux_down_total", "flux_up_qg"]
+    names += ["cooling_cbudevp", "cooling_cbudmltg", "cooling_total"]
+    data = ts.series(RunInput("run", tuple(files)), names, opts())
+    with CM1File(files[0]) as cm1:
+        dz = np.diff(cm1.zf_km)  # the synthetic grid is below top_km, so every level is in the slice
+    low = dz[:2].sum() / dz.sum()  # thickness share of the downdraft levels
+    # rho q w in g m-2 s-1: 1 kg/m3 * 1e-3 kg/kg * w m/s * 1000 g/kg
+    assert data.values["flux_up_qr"] == pytest.approx([2.0 * (1 - low)] * 3, rel=1e-5)
+    assert data.values["flux_down_qr"] == pytest.approx([-3.0 * low] * 3, rel=1e-5)
+    assert data.values["flux_up_total"] == pytest.approx(data.values["flux_up_qr"])
+    assert data.values["flux_down_total"] == pytest.approx(data.values["flux_down_qr"])
+    assert data.values["flux_up_qg"] == pytest.approx([0.0] * 3)
+    assert data.values["cooling_cbudevp"] == pytest.approx([3.6] * 3, rel=1e-5)  # K/h, positive cools
+    assert data.values["cooling_total"] == pytest.approx([10.8] * 3, rel=1e-5)
+
+
+def test_section_flux_and_cooling_plots(tmp_path):
+    data = tmp_path / "data"
+    _microphysics_storm(data / "ctl")
+    _microphysics_storm(data / "a", ntimes=2)
+    cfg = tmp_path / "cfg.yaml"
+    cfg.write_text(
+        f"output_dir: {tmp_path / 'out'}\ndpi: 40\nreference: control/ctl\nexperiments:\n"
+        f"  control:\n    ctl: {{path: {data / 'ctl'}, color: k}}\n"
+        f"  lr:\n    a: {{path: {data / 'a'}, color: red}}\n"
+        "plots:\n  cross_section: {window_km: 10.0}\n"
+    )
+    plots = "section_fluxes,section_cooling,compare_section_fluxes,compare_section_cooling"
+    assert cli.main(["run", "timeseries", "-c", str(cfg), "-e", "lr", "--plots", plots]) == 0
+    out = tmp_path / "out"
+    for folder in ("a/timeseries/section_fluxes", "a/timeseries/section_cooling"):
+        assert len(list((out / folder).glob("*.png"))) == 1
+    flux_csv = out / "lr/timeseries/compare_section_fluxes/compare_section_fluxes_lr.csv"
+    header = next(csv.reader(flux_csv.open()))
+    assert "ctl:flux_up_qr" in header and "a:flux_down_total" in header
+    rows = list(
+        csv.reader((out / "lr/timeseries/compare_section_cooling/compare_section_cooling_lr.csv").open())
+    )
+    assert rows[0] == [
+        "time_s",
+        *(f"{r}:cooling_{t}" for t in ("total", "cbudevp", "cbudmltg") for r in ("ctl", "a")),
+    ]

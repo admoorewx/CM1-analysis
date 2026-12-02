@@ -99,7 +99,7 @@ def test_swath_and_cold_pool_accumulate_over_all_times(tmp_path):
     assert acc.times.tolist() == [0.0, 3600.0, 7200.0]
     assert acc.cell_area_km2 == pytest.approx(np.full((6, 8), 0.25))
     sws = st.accumulate(RunInput("ctl", tuple(files)), opts(swath_field="sws"))
-    assert sws.swath_label.endswith("(sws)")
+    assert sws.swath_label == "lowest-model-level (200 m, CM1 sws) wind"
 
 
 def test_sample_mask_and_area_on_a_stretched_grid(tmp_path):

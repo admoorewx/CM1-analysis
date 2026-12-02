@@ -82,3 +82,26 @@ def test_files_without_the_solver_fields_are_skipped(tmp_path, capsys):
     text = capsys.readouterr().out
     assert "skipped" in text and "prspert" in text
     assert not (tmp_path / "out").exists() or pngs(tmp_path / "out") == []
+
+
+def test_section_row_is_fixed_and_shared_with_cross_sections(caplog):
+    from types import SimpleNamespace
+
+    import numpy as np
+
+    def ctx(y_km=None, shared=None):
+        plot_config = {"cross_section": {"y_km": shared}} if shared is not None else {}
+        return SimpleNamespace(
+            options={"y_km": y_km},
+            settings=SimpleNamespace(plot_config=plot_config),
+            cm1=SimpleNamespace(y_km=np.arange(0.5, 100.0, 1.0)),
+        )
+
+    assert pressure_plots.section_y_km(ctx()) == (50.0, "domain middle")
+    assert pressure_plots.section_y_km(ctx(shared=30)) == (30.0, "cross_section y_km")
+    assert pressure_plots.section_y_km(ctx(y_km=20, shared=30)) == (20.0, "y_km")
+
+    roi = np.arange(40.5, 61.0, 1.0)  # rows of the solved region
+    assert roi[pressure_plots._section_row(ctx(shared=45.2), roi)] == 45.5
+    assert pressure_plots._section_row(ctx(y_km=10), roi) == roi.size // 2  # outside: ROI middle, warned
+    assert "outside the solved region" in caplog.text

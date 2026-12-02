@@ -32,3 +32,23 @@ def test_list(capsys, clean_registry):
     out = capsys.readouterr().out
     assert "planar/swath [time]: Wind swath" in out
     assert "needs: u10 or sws" in out
+
+
+def test_config_values(tmp_path, capsys):
+    path = tmp_path / "cfg.yaml"
+    path.write_text(
+        "output_dir: out\nreference: control/control\n"
+        "experiments:\n  control: {control: {path: /runs/control}}\n"
+        "  shear: {s1: {path: /runs/s1}}\n"
+        "jobs: {times: [21600, 35400]}\n"
+    )
+    expected = {
+        "experiments": "shear",
+        "runs": "/runs/control\n/runs/s1",
+        "reference": "/runs/control",
+        "times": "21600,35400",
+        "compare-times": "21600,35400",  # defaults to times
+    }
+    for key, value in expected.items():
+        assert cli.main(["config", str(path), key]) == 0
+        assert capsys.readouterr().out == value + "\n"

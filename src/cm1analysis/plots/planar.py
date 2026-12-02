@@ -7,15 +7,21 @@ cm1_derecho_compare, swath_coldpool_compare) and the plan views that lived in
 every panel of a given field uses the same style (``_common.FIELD_STYLES``).
 
 Every plot accepts the common option ``extent_km: [xmin, xmax, ymin, ymax]``
-to draw (and read) only part of the domain.
+to draw (and read) only part of the domain. Plots that build up a history
+through the run (swaths, the reflectivity progression, the run overview) and
+the comparisons between runs use ``history_extent_km`` instead, which
+defaults to the full domain so a swath is never cut off where the system
+leaves a zoomed view.
 """
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
+from functools import wraps
 
 import numpy as np
 
+from ..diagnostics import lowest_level, sourced, wind_source
 from ..pipeline import ExperimentContext, Frame, RunContext, RunInput, TimeContext
 from ..registry import Category, Scope, common_options, register, satisfied
 from ..style import SEVERE_WIND, SIG_SEVERE_WIND
@@ -40,7 +46,13 @@ from ._common import (
 PLANAR = Category.PLANAR
 TIME_MATCH_S = 0.5
 
-common_options(PLANAR, {"extent_km": None})
+common_options(
+    PLANAR,
+    {
+        "extent_km": None,  # [xmin, xmax, ymin, ymax] of the per-time plots; None: the full domain
+        "history_extent_km": None,  # the same for swaths and run comparisons; None: the full domain
+    },
+)
 
 COOLING_TERMS = {
     "cbudevp": "Rain evaporation",
@@ -56,7 +68,12 @@ HYDROMETEOR_FIELDS = ("qc", "qr", "qi", "qs", "qg", "qhl", "qh")
 def _level_label(frame: Frame, k: int) -> str:
     z = frame.cm1.z_km[k]
     where = f"{z * 1000:.0f} m" if z < 1.0 else f"{z:.2f} km"
-    return f"lowest level ({where})" if k == 0 else where
+    return lowest_level(frame.cm1) if k == 0 else where
+
+
+def _on_lowest(frame: Frame, what: str) -> str:
+    """A field read at k = 0, titled as such (never as "surface")."""
+    return sourced(what, lowest_level(frame.cm1))
 
 
 def _title(ctx: TimeContext, what: str) -> str:
@@ -104,7 +121,7 @@ def _heights(ctx: TimeContext) -> list[tuple[int, str]]:
 def _at_heights(ctx: TimeContext, field, style: FieldStyle, what: str) -> None:
     """One single-panel figure per requested height; field(k) returns the 2-D field at level k."""
     for k, suffix in _heights(ctx):
-        fig, _ = _single(ctx, field(k), style, f"{what}, {_level_label(ctx, k)}")
+        fig, _ = _single(ctx, field(k), style, sourced(what, _level_label(ctx, k)))
         ctx.save(fig, ctx.seconds, suffix=suffix)
 
 
@@ -118,6 +135,17 @@ def _darken(color: str, factor: float = 0.55) -> tuple[float, float, float]:
 def _hide_unused(axs, used: int) -> None:
     for ax in axs.flat[used:]:
         ax.set_visible(False)
+
+
+def _history(func):
+    """Draw a run- or experiment-scope plot over history_extent_km rather than extent_km."""
+
+    @wraps(func)
+    def wrapper(ctx):
+        options = {**ctx.options, "extent_km": ctx.options["history_extent_km"]}
+        return func(replace(ctx, options=options))  # shares ctx.written, so the report sees the figures
+
+    return wrapper
 
 
 def _on_interval(seconds: float, interval_s: float) -> bool:
@@ -134,9 +162,9 @@ def cref(ctx: TimeContext) -> None:
 
 @register("wind10", PLANAR, requires=["low_level_wind"], options={"arrow_stride": 25})
 def wind10(ctx: TimeContext) -> None:
-    """Low-level (10-m when available) wind speed with direction arrows."""
+    """Diagnosed 10-m wind speed (lowest model level if u10/v10 are absent) with direction arrows."""
     wind = ctx.wind()
-    fig, ax = _single(ctx, wind.speed, WIND, f"{wind.label} wind")
+    fig, ax = _single(ctx, wind.speed, WIND, wind.title())
     s = max(1, int(ctx.options["arrow_stride"]))
     ax.quiver(ctx.x[::s], ctx.y[::s], wind.u[::s, ::s], wind.v[::s, ::s], color="k", width=0.0015)
     ctx.save(fig, ctx.seconds)
@@ -163,9 +191,10 @@ def prspert(ctx: TimeContext) -> None:
 
 @register("sws", PLANAR, requires=["sws"])
 def sws(ctx: TimeContext) -> None:
-    """CM1's own maximum lowest-level wind speed (sws), with the severe-wind contour."""
+    """CM1's maximum wind speed on the lowest model level since the previous output (sws)."""
     data = ctx.read("sws")
-    fig, ax = _single(ctx, data, WIND, ctx.cm1.long_name("sws").capitalize())
+    title = sourced("Maximum wind speed since the previous output", f"CM1 sws, {lowest_level(ctx.cm1)}")
+    fig, ax = _single(ctx, data, WIND, title)
     if np.nanmax(data) >= SEVERE_WIND:
         ax.contour(ctx.x, ctx.y, data, levels=[SEVERE_WIND], colors="k", linewidths=0.5)
     ctx.save(fig, ctx.seconds)
@@ -180,11 +209,11 @@ def max_w_5km(ctx: TimeContext) -> None:
 
 @register("sfc_pressure", PLANAR, requires=["surface_pressure"])
 def sfc_pressure(ctx: TimeContext) -> None:
-    """Surface pressure (psfc, or the lowest-level pressure)."""
+    """Diagnosed surface pressure (psfc), or pressure on the lowest model level."""
     from ..diagnostics import surface_pressure
 
     data, which = surface_pressure(ctx.cm1, ctx.time, ctx.window)
-    fig, _ = _single(ctx, data, FIELD_STYLES["pressure"], f"{which} pressure")
+    fig, _ = _single(ctx, data, FIELD_STYLES["pressure"], sourced("Pressure", which))
     ctx.save(fig, ctx.seconds)
 
 
@@ -201,16 +230,16 @@ def buoyancy(ctx: TimeContext) -> None:
 # ------------------------------------------------------- multi-panel times
 @register("surface", PLANAR, requires=["cref", "low_level_wind", "surface_pressure", "t2"])
 def surface(ctx: TimeContext) -> None:
-    """Four panels: reflectivity, low-level wind, surface pressure, 2-m temperature."""
+    """Four panels: reflectivity, 10-m wind, surface pressure, 2-m temperature (diagnosed fields)."""
     from ..diagnostics import surface_pressure
 
     wind = ctx.wind()
     pressure, which = surface_pressure(ctx.cm1, ctx.time, ctx.window)
     panels = [
         (ctx.read("cref"), FIELD_STYLES["cref"], "Composite reflectivity"),
-        (wind.speed, WIND, f"{wind.label} wind"),
-        (pressure, FIELD_STYLES["pressure"], f"{which} pressure"),
-        (ctx.read("t2"), FIELD_STYLES["t2"], "2-m temperature"),
+        (wind.speed, WIND, wind.title()),
+        (pressure, FIELD_STYLES["pressure"], sourced("Pressure", which)),
+        (ctx.read("t2"), FIELD_STYLES["t2"], sourced("Temperature", "diagnosed 2 m")),
     ]
     fig, axs = panel_grid(2, 2)
     for n, (ax, (data, style, title)) in enumerate(zip(axs.flat, panels, strict=True)):
@@ -231,7 +260,7 @@ def hydrometeors(ctx: TimeContext) -> None:
     panels = [(ctx.read("cref"), FIELD_STYLES["cref"], "Composite reflectivity")]
     if satisfied(ctx.cm1, "low_level_wind"):
         wind = ctx.wind()
-        panels.append((wind.speed, WIND, f"{wind.label} wind"))
+        panels.append((wind.speed, WIND, wind.title()))
     if ctx.cm1.has("cpc"):
         panels.append((ctx.read("cpc"), FIELD_STYLES["cpc"], "Cold pool intensity"))
     species = (["qv"] if ctx.options["include_vapor"] and ctx.cm1.has("qv") else []) + ctx.cm1.hydrometeors
@@ -307,6 +336,7 @@ def hydrometeor_flux(ctx: TimeContext) -> None:
 
 # ------------------------------------------------------------- run scope
 @register("overview", PLANAR, scope=Scope.RUN, requires=["cref", "low_level_wind"])
+@_history
 def overview(ctx: RunContext) -> None:
     """Four panels per time: reflectivity, cold pool, low-level wind, and the wind swath so far."""
     swath = None
@@ -318,12 +348,12 @@ def overview(ctx: RunContext) -> None:
         if frame.cm1.has("cpc"):
             cold = (frame.read("cpc"), FIELD_STYLES["cpc"], "Cold pool intensity")
         else:
-            cold = (frame.read("thpert", level=0), FIELD_STYLES["thpert"], r"Lowest-level $\theta'$")
+            cold = (frame.read("thpert", level=0), FIELD_STYLES["thpert"], _on_lowest(frame, r"$\theta'$"))
         panels = [
             (frame.read("cref"), FIELD_STYLES["cref"], "Composite reflectivity"),
             cold,
-            (wind.speed, WIND, f"{wind.label} wind"),
-            (swath, WIND, f"{wind.label} wind swath"),
+            (wind.speed, WIND, wind.title()),
+            (swath, WIND, wind.title("Wind swath")),
         ]
         fig, axs = panel_grid(2, 2)
         for n, (ax, (data, style, title)) in enumerate(zip(axs.flat, panels, strict=True)):
@@ -340,6 +370,7 @@ def overview(ctx: RunContext) -> None:
     requires=["low_level_wind", "cref"],
     options={"refl_dbz": 45.0, "interval_s": 7200.0},
 )
+@_history
 def wind_swath(ctx: RunContext) -> None:
     """Accumulated low-level wind swath with reflectivity outlines at a fixed interval."""
     swath, outlines, label = None, [], ""
@@ -368,7 +399,7 @@ def wind_swath(ctx: RunContext) -> None:
     km_axes(ax, ctx.fonts)
     hours = ctx.options["interval_s"] / 3600.0
     ax.set_title(
-        f"Accumulated {label} maximum wind swath\nwith {hours:g}-hourly {ctx.options['refl_dbz']:g} dBZ "
+        f"Accumulated maximum {label} wind\nwith {hours:g}-hourly {ctx.options['refl_dbz']:g} dBZ "
         f"outlines, {ctx.run.display_name}",
         fontsize=ctx.fonts["title"],
     )
@@ -382,6 +413,7 @@ def wind_swath(ctx: RunContext) -> None:
     requires=["cref"],
     options={"min_dbz": 35.0, "interval_s": 7200.0},
 )
+@_history
 def refl_progression(ctx: RunContext) -> None:
     """Reflectivity above a threshold at a fixed interval, overlaid to show the system's track."""
     snapshots = []
@@ -414,6 +446,7 @@ def refl_progression(ctx: RunContext) -> None:
     requires=[tuple(COOLING_TERMS), "cref", "low_level_wind"],
     options={"top_km": None, "wind_contour": SIG_SEVERE_WIND},
 )
+@_history
 def cooling_budget(ctx: RunContext) -> None:
     """Accumulated column-minimum cold-pool cooling terms (cbud*) with the wind swath outlined."""
     top, contour = ctx.options["top_km"], ctx.options["wind_contour"]
@@ -434,10 +467,12 @@ def cooling_budget(ctx: RunContext) -> None:
 
         panels = [
             (frame.read("cref"), FIELD_STYLES["cref"], "Composite reflectivity", False),
-            (swath, WIND, f"{wind.label} wind swath", False),
+            (swath, WIND, wind.title("Wind swath"), False),
         ]
         if coldest is not None:
-            panels.append((coldest, FIELD_STYLES["coldpool_min"], r"Lowest-level minimum $\theta'$", True))
+            panels.append(
+                (coldest, FIELD_STYLES["coldpool_min"], _on_lowest(frame, r"Minimum $\theta'$"), True)
+            )
         panels += [(acc[t], FIELD_STYLES["cooling"], f"{COOLING_TERMS[t]} ({t})", True) for t in terms]
 
         ncols = 3
@@ -472,6 +507,7 @@ def cooling_budget(ctx: RunContext) -> None:
     requires=["w_scalar", "cref"],
     options={"top_km": 5.0, "refl_dbz": 35.0, "interval_s": 3600.0, "frames": True},
 )
+@_history
 def downdraft_swath(ctx: RunContext) -> None:
     """Running minimum of column-minimum w (the strongest downdraft so far), per time and final.
 
@@ -522,16 +558,27 @@ class _Row:
     diff_style: str
     needs: str
     title: str
+    source: str | None = None  # second title line: "wind" (10 m or lowest level) or "lowest"
 
 
 ROWS = {
     "cref": _Row("cref", "cref_diff", "cref", "Composite reflectivity"),
     "cpc": _Row("cpc", "wind_diff", "cpc", "Cold pool intensity"),
-    "thpert": _Row("thpert", "thpert_diff", "thpert", r"Lowest-level $\theta'$"),
-    "wind": _Row("wind", "wind_diff", "low_level_wind", "Low-level wind"),
-    "wind_swath": _Row("wind", "wind_diff", "low_level_wind", "Low-level wind swath"),
-    "coldpool_swath": _Row("coldpool_min", "thpert_diff", "thpert", r"Minimum lowest-level $\theta'$"),
+    "thpert": _Row("thpert", "thpert_diff", "thpert", r"$\theta'$", "lowest"),
+    "wind": _Row("wind", "wind_diff", "low_level_wind", "Wind", "wind"),
+    "wind_swath": _Row("wind", "wind_diff", "low_level_wind", "Wind swath", "wind"),
+    "coldpool_swath": _Row("coldpool_min", "thpert_diff", "thpert", r"Minimum $\theta'$", "lowest"),
 }
+
+
+def _row_title(row: str, frame: Frame) -> str:
+    """A row's title, saying whether its field is diagnosed (10 m) or on the lowest model level."""
+    spec = ROWS[row]
+    if spec.source == "wind":
+        return sourced(spec.title, wind_source(frame.cm1))
+    if spec.source == "lowest":
+        return sourced(spec.title, lowest_level(frame.cm1))
+    return spec.title
 
 
 class _RunState:
@@ -592,6 +639,7 @@ def _frames_at(ctx: ExperimentContext, entries, run_names):
     requires=["cref", "low_level_wind"],
     options={"rows": ["cref", "cpc", "wind_swath"]},
 )
+@_history
 def compare(ctx: ExperimentContext) -> None:
     """One column per run (reference first), one row per field, at every common time."""
     rows = list(ctx.options["rows"])
@@ -616,7 +664,7 @@ def compare(ctx: ExperimentContext) -> None:
                 )
                 km_axes(ax, ctx.fonts, xlabel=r == len(rows) - 1, ylabel=c == 0)
                 if c == 0:
-                    ax.set_ylabel(f"{ROWS[row].title}\ny (km)", fontsize=ctx.fonts["axis_label"])
+                    ax.set_ylabel(f"{_row_title(row, frame)}\ny (km)", fontsize=ctx.fonts["axis_label"])
             axs[0, c].set_title(labels[name], fontsize=ctx.fonts["title"])
         if plot:
             for r, row in enumerate(rows):
@@ -641,6 +689,7 @@ def _require_reference(ctx: ExperimentContext) -> RunInput:
     requires=["cref", "low_level_wind", "thpert"],
     options={"rows": ["cref", "wind_swath", "thpert"]},
 )
+@_history
 def compare_diff(ctx: ExperimentContext) -> None:
     """Each run beside the reference and their difference (run minus reference), per time."""
     ref = _require_reference(ctx)
@@ -669,7 +718,7 @@ def compare_diff(ctx: ExperimentContext) -> None:
                     frame,
                     a,
                     FIELD_STYLES[spec.style],
-                    f"{ref.display_name}: {spec.title}",
+                    f"{ref.display_name}: {_row_title(row, frame)}",
                     ctx.fonts,
                     xlabel=last,
                 )
@@ -679,7 +728,7 @@ def compare_diff(ctx: ExperimentContext) -> None:
                     frame,
                     b,
                     FIELD_STYLES[spec.style],
-                    f"{run.display_name}: {spec.title}",
+                    f"{run.display_name}: {_row_title(row, frames[run.name])}",
                     ctx.fonts,
                     xlabel=last,
                     ylabel=False,
@@ -703,6 +752,7 @@ def compare_diff(ctx: ExperimentContext) -> None:
 
 
 @register("swath_diff", PLANAR, scope=Scope.EXPERIMENT, requires=["low_level_wind", "thpert"])
+@_history
 def swath_diff(ctx: ExperimentContext) -> None:
     """Final wind and cold-pool swaths of each run beside the reference, with differences."""
     ref = _require_reference(ctx)
@@ -730,7 +780,7 @@ def swath_diff(ctx: ExperimentContext) -> None:
                 frame,
                 a,
                 FIELD_STYLES[spec.style],
-                f"{ref.display_name}: {spec.title}",
+                f"{ref.display_name}: {_row_title(row, frame)}",
                 ctx.fonts,
                 xlabel=r == 1,
             )
@@ -740,7 +790,7 @@ def swath_diff(ctx: ExperimentContext) -> None:
                 frame,
                 b,
                 FIELD_STYLES[spec.style],
-                f"{run.display_name}: {spec.title}",
+                f"{run.display_name}: {_row_title(row, frames[run.name])}",
                 ctx.fonts,
                 xlabel=r == 1,
                 ylabel=False,

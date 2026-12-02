@@ -5,6 +5,7 @@ Kept in one place so every figure in a paper or review uses the same scales.
 
 from __future__ import annotations
 
+import os
 from collections.abc import Mapping
 from pathlib import Path
 
@@ -104,11 +105,20 @@ def apply_fonts(overrides: Mapping[str, int] | None = None) -> dict[str, int]:
 
 
 def save_figure(fig, path: str | Path, dpi: int = DEFAULT_DPI) -> Path:
-    """Save and close a figure, creating the directory if needed. Returns the path."""
+    """Save and close a figure, creating the directory if needed. Returns the path.
+
+    The figure is written under a temporary name and renamed into place, so a job
+    killed mid-save never leaves a truncated image under the final name.
+    """
     import matplotlib.pyplot as plt
 
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
-    fig.savefig(path, dpi=dpi, bbox_inches="tight")
-    plt.close(fig)
+    tmp = path.with_name(path.name + ".tmp")
+    try:
+        fig.savefig(tmp, dpi=dpi, bbox_inches="tight", format=path.suffix.lstrip(".") or None)
+        os.replace(tmp, path)
+    finally:
+        plt.close(fig)
+        tmp.unlink(missing_ok=True)
     return path

@@ -33,12 +33,21 @@ experiments:
 # Run that comparison plots difference against, written "group/run".
 reference: control/control
 
+# Optional: what batch job scripts plot. The plotting commands ignore it; job
+# scripts read it with `cm1plot config <file> <key>` (keys: experiments, runs,
+# reference, times, compare-times), so this file is the only one to edit.
+# jobs:
+#   experiments: [lapse_rate]   # groups to compare; omit for every group with a run besides the reference
+#   times: [21600, 35400]       # per-time plots, in seconds; omit or [] for every time
+#   compare_times: [35400]      # experiment comparisons; omit to use times
+
 # Per-category plot options. Inside a category, a key naming a plot holds that
 # plot's options; other keys apply to every plot in the category.
 # `cm1plot list --category planar` shows each plot's options and defaults.
 plots:
   planar:
-    extent_km: [800, 1400, 450, 1100]   # [xmin, xmax, ymin, ymax]; omit for the full domain
+    extent_km: [800, 1400, 450, 1100]   # [xmin, xmax, ymin, ymax] of the per-time plots; omit for the full domain
+    # history_extent_km: [...]          # same for swaths and run comparisons; omitted, they show the full domain
     thpert: {heights_km: [0, 1, 3]}       # 0 = lowest model level; one figure per height
     prspert: {heights_km: [0, 1, 3, 5]}
     wind_swath: {refl_dbz: 45.0, interval_s: 7200}
@@ -46,7 +55,8 @@ plots:
   cross_section:
     window_km: 100.0          # section length; most of it behind the gust front
     trailing_fraction: 0.75   # share of the window behind (west of) the gust front
-    # y_km: 750.0             # pin the section row; omit to follow the bow apex
+    # y_km: 750.0             # row of every section (also the pressure sections); omit for the domain middle
+    # auto_row: apex          # move the row with the storm instead (apex or max_wind); jumps between times
     average_km: 40.0          # average each section across the line (Mahoney and Lackmann 2011); 0 = one row
     # storm_u: 24.0           # c_x in m/s; omit to estimate it from the leading edge's motion
     leading_edge: cold_pool   # edge tracked for c_x: cold_pool, or reflectivity (>= edge_dbz, their 40 dBZ)
@@ -54,6 +64,8 @@ plots:
     cmt_section: {average_s: 1800}   # budget profiles averaged over 30 min, as in Mahoney et al. (2009)
   timeseries:
     # metrics: [max_sws, max_wind, min_thpert, max_sus, system_speed, severe_coverage, cold_pool_wind]
+    # also available: flux_up_<q>, flux_down_<q> (q = qc, qr, ..., total) and cooling_<cbud term or total>,
+    # means over the cross-section slice (section_fluxes / section_cooling plot them all)
     severe_mps: 25.7          # 50 kt (Mahoney and Lackmann 2011)
     storm_dbz: 30.0           # storm area that severe_coverage is normalized by
     lead_extent_km: 40.0      # cold_pool_wind: leading part of the cold pool (Mahoney et al. 2009)

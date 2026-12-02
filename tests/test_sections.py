@@ -96,11 +96,22 @@ def test_storm_motion_from_gust_front(tmp_path):
 
 def test_single_time_has_unknown_motion_and_pinned_row(tmp_path):
     files = write_moving_storm(tmp_path / "run", ntimes=1)
-    place = sections.placements(files, {**OPTIONS, "y_km": 0.8})[(files[0], 0)]
+    fixed = {**OPTIONS, "auto_row": None}
+    place = sections.placements(files, {**fixed, "y_km": 0.8})[(files[0], 0)]
     assert place.storm_u is None and place.storm_source == "unknown"
     assert place.j == 1  # y = 0.75 km is nearest 0.8
     with pytest.raises(ValueError, match="outside the domain"):
-        sections.placements(files, {**OPTIONS, "y_km": 99.0})
+        sections.placements(files, {**fixed, "y_km": 99.0})
+    with pytest.raises(ValueError, match="set only one"):
+        sections.placements(files, {**OPTIONS, "y_km": 0.8})
+
+
+def test_default_row_is_fixed_at_domain_middle(tmp_path):
+    files = write_moving_storm(tmp_path / "run")
+    with CM1File(files[0]) as cm1:
+        middle = int(np.argmin(np.abs(cm1.y_km - 0.5 * (cm1.y_km[0] + cm1.y_km[-1]))))
+    places = sections.placements(files, {**OPTIONS, "auto_row": None})
+    assert {p.j for p in places.values()} == {middle}
 
 
 def test_section_fields_and_physics(tmp_path):
