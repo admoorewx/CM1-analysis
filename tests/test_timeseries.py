@@ -230,3 +230,65 @@ def test_section_flux_and_cooling_plots(tmp_path):
         "time_s",
         *(f"{r}:cooling_{t}" for t in ("total", "cbudevp", "cbudmltg") for r in ("ctl", "a")),
     ]
+
+
+# ------------------------------------------------------------- disk cache
+def _count_computes(monkeypatch):
+    calls = []
+    real = ts._file_series
+
+    def counted(path, metrics, *args):
+        calls.append((path.name, tuple(metrics)))
+        return real(path, metrics, *args)
+
+    monkeypatch.setattr(ts, "_file_series", counted)
+    return calls
+
+
+def test_disk_cache_reuses_values_in_a_later_job(tmp_path, monkeypatch):
+    run = RunInput("ctl", tuple(write_run(tmp_path / "ctl", ntimes=3)))
+    metrics = ["max_sws", "min_thpert", "system_speed"]
+    plain = ts.series(run, metrics, opts())
+    ts._series.cache_clear()
+    calls = _count_computes(monkeypatch)
+    first = ts.series(run, metrics, opts(), tmp_path / "cache")
+    assert len(calls) == 3
+    ts._series.cache_clear()  # a new process: only the disk cache is left
+    sections._placements.cache_clear()
+    again = ts.series(run, metrics, opts(), tmp_path / "cache")
+    assert len(calls) == 3
+    for data in (first, again):
+        assert data.times.tolist() == plain.times.tolist()
+        for m in metrics:
+            np.testing.assert_array_equal(data.values[m], plain.values[m])
+
+
+def test_disk_cache_computes_only_missing_metrics_and_files(tmp_path, monkeypatch):
+    files = write_run(tmp_path / "ctl", ntimes=3)
+    run = RunInput("ctl", tuple(files))
+    cache = tmp_path / "cache"
+    ts.series(run, ["max_sws"], opts(), cache)
+    (entry,) = (cache / "series").iterdir()
+    (entry / f"{files[2].stem}.npz").unlink()  # as if the job stopped before the last file
+    ts._series.cache_clear()
+    calls = _count_computes(monkeypatch)
+    data = ts.series(run, ["max_sws", "min_thpert"], opts(), cache)
+    resumed = [(files[2].name, ("max_sws", "min_thpert"))]
+    assert calls == [(f.name, ("min_thpert",)) for f in files[:2]] + resumed
+    assert data.values["min_thpert"].size == 3
+
+
+def test_disk_cache_key_follows_files_and_options(tmp_path, monkeypatch):
+    files = write_run(tmp_path / "ctl", ntimes=2)
+    run = RunInput("ctl", tuple(files))
+    cache = tmp_path / "cache"
+    ts.series(run, ["max_sws"], opts(), cache)
+    ts._series.cache_clear()
+    calls = _count_computes(monkeypatch)
+    ts.series(run, ["max_sws"], opts(extent_km=[0.0, 1.5, 0.0, 1.5]), cache)  # other options
+    assert len(calls) == 2
+    write_cm1_file(files[0], times=(0.0,), seed=5)  # rewritten output
+    ts._series.cache_clear()
+    ts.series(run, ["max_sws"], opts(), cache)
+    assert len(calls) == 4
+    assert len(list((cache / "series").iterdir())) == 3

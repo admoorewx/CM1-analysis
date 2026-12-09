@@ -77,6 +77,11 @@ def main(argv: Sequence[str] | None = None) -> int:
         help="don't redo a plot (per time, or per run/experiment) that an earlier job finished with the "
         "same options and whose figures all still exist; for resubmitting jobs that ran out of time",
     )
+    run.add_argument(
+        "--no-cache",
+        action="store_true",
+        help="recompute timeseries metrics instead of reusing values saved under <output>/.cache",
+    )
     run.set_defaults(func=_run)
 
     args = parser.parse_args(argv)
@@ -115,6 +120,7 @@ def _run(args: argparse.Namespace) -> int:
         plot_config=config.plots if config else {},
         times=tuple(float(t) for t in args.times.split(",")) if args.times else None,
         skip_existing=args.skip_existing,
+        cache=not args.no_cache,
     )
     pattern = config.file_pattern if config else DEFAULT_PATTERN
 

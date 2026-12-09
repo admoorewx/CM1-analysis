@@ -28,7 +28,12 @@ CM1's ``cbud*`` terms, in K h-1 (positive cools). ``section_fluxes`` and
 of an experiment.
 
 All metrics are computed in one pass per run, reading each field once, and
-shared by every timeseries plot. Each figure is written with a CSV of its
+shared by every timeseries plot. They are also saved per output file under
+``<output_dir>/.cache/series`` (``--no-cache`` turns this off), so later jobs,
+such as each experiment group that compares against the control run, and a job
+resubmitted after running out of time, reuse them instead of reading the files
+again. Changing the run's files, the metric options or the metric code starts
+a fresh cache. Each figure is written with a CSV of its
 values. Times come from the files' own ``time`` variable. ``extent_km``
 restricts the domain reductions (not the storm-following metrics).
 """
@@ -36,7 +41,10 @@ restricts the domain reductions (not the storm-following metrics).
 from __future__ import annotations
 
 import csv
+import hashlib
+import json
 import logging
+import os
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from functools import lru_cache
@@ -48,6 +56,7 @@ import numpy as np
 from matplotlib.lines import Line2D
 
 from .. import diagnostics
+from .. import sections as sections_module
 from ..io import CM1File
 from ..pipeline import ExperimentContext, Frame, RunContext, RunInput, window_for
 from ..registry import Category, Scope, category_options, common_options, register, satisfied
@@ -277,7 +286,10 @@ def metric_options(ctx) -> dict[str, Any]:
     return opt
 
 
-def series(run: RunInput, metrics: Sequence[str], opt: Mapping[str, Any]) -> Series:
+def series(
+    run: RunInput, metrics: Sequence[str], opt: Mapping[str, Any], cache_dir: Path | None = None
+) -> Series:
+    """Metric values of a run. With ``cache_dir``, values are kept on disk per output file and reused."""
     unknown = [m for m in metrics if m not in METRICS]
     if unknown:
         raise ValueError(f"unknown metric(s) {unknown}; choose from {sorted(METRICS)}")
@@ -285,7 +297,7 @@ def series(run: RunInput, metrics: Sequence[str], opt: Mapping[str, Any]) -> Ser
     keys = ("severe_mps", "storm_dbz", "lead_extent_km", "lead_depth_km")
     scalars = tuple((k, opt.get(k)) for k in keys)
     section = tuple((k, _freeze(opt.get("section", {}).get(k))) for k in SECTION_KEYS)
-    return _series(tuple(run.files), tuple(metrics), extent, scalars, section)
+    return _series(tuple(run.files), tuple(metrics), extent, scalars, section, cache_dir)
 
 
 def _freeze(value):
@@ -293,26 +305,109 @@ def _freeze(value):
 
 
 @lru_cache(maxsize=32)
-def _series(files: tuple[Path, ...], metrics: tuple[str, ...], extent, scalars, section) -> Series:
+def _series(
+    files: tuple[Path, ...], metrics: tuple[str, ...], extent, scalars, section, cache_dir: Path | None = None
+) -> Series:
     opt = dict(scalars)
     opt["section"] = dict(section)
     with CM1File(files[0]) as first:
         usable = [m for m in metrics if _available(first, METRICS[m])]
     for m in sorted(set(metrics) - set(usable)):
         log.warning("metric %s skipped: %s lacks %s", m, files[0].name, METRICS[m].requires)
-    places = placements(files, opt["section"]) if any(METRICS[m].placed for m in usable) else {}
+    store = None if cache_dir is None else SeriesStore(cache_dir, files, (extent, scalars, section))
+    places = None  # computed only if a file needs a placed metric that is not stored
     times, values = [], {m: [] for m in usable}
+    reused = 0
     for path in files:
-        with CM1File(path) as cm1:
-            window = window_for(cm1, extent)
-            for index, seconds in enumerate(cm1.times):
-                frame = Frame(cm1, index, float(seconds), window)
-                place = places.get((path, index))
-                times.append(float(seconds))
-                for m in usable:
-                    values[m].append(METRICS[m].compute(frame, place, opt))
+        stored = store.load(path) if store else None
+        missing = usable if stored is None else [m for m in usable if m not in stored.values]
+        if missing:
+            if places is None and any(METRICS[m].placed for m in missing):
+                places = placements(files, opt["section"])
+            fresh = _file_series(path, missing, extent, places, opt)
+            if stored is None or not np.array_equal(stored.times, fresh.times):
+                if stored is not None:  # file's times changed under the same key; start over
+                    fresh = _file_series(path, usable, extent, places, opt)
+                stored = fresh
+            else:
+                stored.values.update(fresh.values)
+            if store:
+                store.save(path, stored)
+        else:
+            reused += 1
+        times.extend(stored.times.tolist())
+        for m in usable:
+            values[m].extend(stored.values[m].tolist())
+    if store:
+        log.info("timeseries metrics: %d of %d file(s) reused from %s", reused, len(files), store.directory)
     order = np.argsort(times, kind="stable")
     return Series(np.asarray(times)[order], {m: np.asarray(v, dtype=float)[order] for m, v in values.items()})
+
+
+def _file_series(path: Path, metrics: Sequence[str], extent, places, opt) -> Series:
+    """Metrics at every time of one output file, in the file's order."""
+    times, values = [], {m: [] for m in metrics}
+    with CM1File(path) as cm1:
+        window = window_for(cm1, extent)
+        for index, seconds in enumerate(cm1.times):
+            frame = Frame(cm1, index, float(seconds), window)
+            place = places.get((path, index)) if places else None
+            times.append(float(seconds))
+            for m in metrics:
+                values[m].append(METRICS[m].compute(frame, place, opt))
+    return Series(np.asarray(times, dtype=float), {m: np.asarray(v, dtype=float) for m, v in values.items()})
+
+
+# ------------------------------------------------------------ disk cache
+# Metric values depend on this code too; editing any of these modules starts a new cache.
+_CACHE_SOURCES = (Path(__file__), Path(diagnostics.__file__), Path(sections_module.__file__))
+
+
+@lru_cache(maxsize=1)
+def _code_hash() -> str:
+    h = hashlib.sha1()
+    for src in _CACHE_SOURCES:
+        h.update(src.read_bytes())
+    return h.hexdigest()[:12]
+
+
+class SeriesStore:
+    """Metric values of one run under one set of options, a ``.npz`` per output file.
+
+    The key covers every file of the run (path, size, modification time), since
+    section placement fits the storm motion across files; the options that the
+    metrics read; and the source of the modules that compute them. A file's
+    entry is written as soon as it is done, so a job that runs out of time
+    keeps what it finished.
+    """
+
+    def __init__(self, cache_dir: Path, files: Sequence[Path], options: Any):
+        inputs = []
+        for f in files:
+            st = Path(f).stat()
+            inputs.append([str(Path(f).resolve()), st.st_size, st.st_mtime_ns])
+        key = json.dumps({"files": inputs, "options": options, "code": _code_hash()}, default=str)
+        digest = hashlib.sha1(key.encode()).hexdigest()[:16]
+        run = Path(files[0]).resolve().parent.name
+        self.directory = Path(cache_dir) / "series" / f"{run}-{digest}"
+
+    def _path(self, file: Path) -> Path:
+        return self.directory / f"{Path(file).stem}.npz"
+
+    def load(self, file: Path) -> Series | None:
+        try:
+            with np.load(self._path(file)) as data:
+                values = {k[2:]: data[k] for k in data.files if k.startswith("m_")}
+                return Series(data["times"], values)
+        except (OSError, ValueError, KeyError):
+            return None
+
+    def save(self, file: Path, data: Series) -> None:
+        self.directory.mkdir(parents=True, exist_ok=True)
+        path = self._path(file)
+        tmp = path.with_name(f"{path.stem}.{os.getpid()}.tmp.npz")
+        np.savez(tmp, times=data.times, **{f"m_{k}": v for k, v in data.values.items()})
+        os.replace(tmp, path)  # atomic, so concurrent jobs never read half a file
 
 
 def _available(cm1: CM1File, metric: Metric) -> bool:
@@ -363,7 +458,7 @@ ANY_METRIC = [("sws", "low_level_wind", "thpert", "sus")]
 @register("timeseries", TIMESERIES, scope=Scope.RUN, requires=ANY_METRIC)
 def timeseries(ctx: RunContext) -> None:
     """One panel per metric for a single run, with the values written to CSV."""
-    data = series(ctx.run, ctx.options["metrics"], metric_options(ctx))
+    data = series(ctx.run, ctx.options["metrics"], metric_options(ctx), ctx.settings.cache_dir)
     names = list(data.values)
     if not names:
         raise ValueError("none of the requested metrics can be computed from this run")
@@ -389,7 +484,7 @@ def speed_vs_cold_pool_wind(ctx: RunContext) -> None:
     If the system moves at about the speed of the winds in the forward part of
     its cold pool, the two lines track each other.
     """
-    data = series(ctx.run, ["system_speed", "cold_pool_wind"], metric_options(ctx))
+    data = series(ctx.run, ["system_speed", "cold_pool_wind"], metric_options(ctx), ctx.settings.cache_dir)
     if set(data.values) != {"system_speed", "cold_pool_wind"}:
         raise ValueError("needs both system_speed and cold_pool_wind")
     opt = ctx.options
@@ -436,7 +531,7 @@ def compare_timeseries(ctx: ExperimentContext) -> None:
     """One figure per metric with a line per run (reference first), colored as in the config."""
     runs = ctx.all_runs
     opt = metric_options(ctx)
-    data = {run.name: series(run, ctx.options["metrics"], opt) for run in runs}
+    data = {run.name: series(run, ctx.options["metrics"], opt, ctx.settings.cache_dir) for run in runs}
     all_times = np.unique(np.concatenate([d.times for d in data.values()]))
     for name in ctx.options["metrics"]:
         have = [run for run in runs if name in data[run.name].values]
@@ -486,7 +581,8 @@ def _section_panels(ctx, runs: Sequence[RunInput], group: str) -> None:
     flux = group == "flux"
     opt = metric_options(ctx)
     names = FLUX_METRICS if flux else COOLING_METRICS
-    data = {run.name: series(run, _available_metrics(run, names), opt) for run in runs}
+    cache = ctx.settings.cache_dir
+    data = {run.name: series(run, _available_metrics(run, names), opt, cache) for run in runs}
     keys = ["total", *HYDROMETEORS] if flux else ["total", *COOLING_TERMS]
     panels = []  # (title, [(metric, linestyle)])
     for key in keys:

@@ -84,6 +84,11 @@ class Settings:
     plot_config: Mapping[str, Mapping[str, Any]] = field(default_factory=dict)  # per category
     times: tuple[float, ...] | None = None  # only these output times (s); None = all
     skip_existing: bool = False  # don't redo plots whose completion record is current
+    cache: bool = True  # keep computed timeseries metrics under output_dir/.cache for later jobs
+
+    @property
+    def cache_dir(self) -> Path | None:
+        return self.output_dir / ".cache" if self.cache else None
 
 
 @dataclass
