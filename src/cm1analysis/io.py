@@ -41,6 +41,18 @@ _LOCATIONS = {
 Index = int | slice | None
 
 
+def _unfiltered_chunks(var) -> bool:
+    """True for a chunked variable stored without compression, shuffle or checksums.
+
+    Only such chunks can be read in part; a filtered chunk is always decoded
+    whole, so it keeps the cache (a later read of the same level reuses it).
+    """
+    if var.chunking() == "contiguous":
+        return False
+    filters = var.filters() or {}
+    return not any(value for key, value in filters.items() if key != "complevel")
+
+
 class CM1File:
     """One CM1 output file.
 
@@ -54,6 +66,7 @@ class CM1File:
     def __init__(self, path: str | Path):
         self.path = Path(path)
         self.ds = Dataset(self.path, "r")
+        self._cache_set: set[str] = set()  # variables whose chunk cache has been chosen
         try:
             self._load_grid()
         except Exception:
@@ -212,9 +225,18 @@ class CM1File:
 
     def _var(self, name: str):
         try:
-            return self.ds.variables[name]
+            var = self.ds.variables[name]
         except KeyError:
             raise KeyError(f"{self.path.name} has no variable {name!r}") from None
+        if name not in self._cache_set:
+            self._cache_set.add(name)
+            if _unfiltered_chunks(var):
+                # CM1 chunks a field by whole levels (10 MB at 1600 x 1600). A
+                # chunk that fits the cache is read whole even for a small
+                # subset; with no cache HDF5 reads only the selected points of
+                # an uncompressed chunk (25-50x faster for section bands).
+                var.set_var_chunk_cache(size=0)
+        return var
 
     def close(self) -> None:
         self.ds.close()

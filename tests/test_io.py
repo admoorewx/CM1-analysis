@@ -127,3 +127,23 @@ def test_run_listing_skips_cm1_stats_file(tmp_path):
         ds.createDimension("time", None)
         ds.createVariable("xh", "f4", ("xh",)).units = "degree_east"
     assert [f.name for f in find_output_files(tmp_path)] == ["cm1out_000001.nc"]
+
+
+def test_chunk_cache_off_only_for_uncompressed_chunks(cm1_path):
+    """CM1 chunks by whole levels; subsets of uncompressed fields skip the cache, compressed keep it."""
+    rng = np.random.default_rng(1)
+    with Dataset(cm1_path, "a") as ds:
+        dims = ("time", "nk", "nj", "ni")
+        shape = (1, NZ, NY, NX)
+        chunks = [1, 1, NY, NX]
+        plain = ds.createVariable("plain", "f4", dims, chunksizes=chunks)
+        packed = ds.createVariable("packed", "f4", dims, chunksizes=chunks, zlib=True, shuffle=True)
+        plain[:] = rng.standard_normal(shape).astype("f4")
+        packed[:] = rng.standard_normal(shape).astype("f4")
+        expect = {n: ds[n][0, :, 1:3, 2:5] for n in ("plain", "packed")}
+
+    with CM1File(cm1_path) as cm1:
+        for name, want in expect.items():
+            np.testing.assert_array_equal(cm1.read(name, 0, y=slice(1, 3), x=slice(2, 5)), want)
+        assert cm1.ds["plain"].get_var_chunk_cache()[0] == 0
+        assert cm1.ds["packed"].get_var_chunk_cache()[0] > 0
