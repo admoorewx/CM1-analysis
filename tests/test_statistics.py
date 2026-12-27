@@ -87,15 +87,17 @@ def opts(**kw):
 
 
 def test_swath_and_cold_pool_accumulate_over_all_times(tmp_path):
-    files = write_run(tmp_path / "ctl", ntimes=3, fields=("u10", "v10", "thpert", "sws"))
+    files = write_run(tmp_path / "ctl", ntimes=3, fields=("u10", "v10", "thpert", "sws", "cpc"))
     acc = st.accumulate(RunInput("ctl", tuple(files)), opts())
-    speeds, colds = [], []
+    speeds, colds, cs = [], [], []
     for path in files:
         with Dataset(path) as ds:
             speeds.append(np.hypot(ds["u10"][0], ds["v10"][0]))
             colds.append(ds["thpert"][0, 0])
+            cs.append(ds["cpc"][0])
     np.testing.assert_allclose(acc.swath, np.max(speeds, axis=0), rtol=1e-6)
     np.testing.assert_allclose(acc.cold_pool, np.min(colds, axis=0), rtol=1e-6)
+    np.testing.assert_allclose(acc.cold_pool_c, np.max(cs, axis=0), rtol=1e-6)
     assert acc.times.tolist() == [0.0, 3600.0, 7200.0]
     assert acc.cell_area_km2 == pytest.approx(np.full((6, 8), 0.25))
     sws = st.accumulate(RunInput("ctl", tuple(files)), opts(swath_field="sws"))
@@ -176,6 +178,33 @@ def test_experiment_statistics_plots(tmp_path):
     assert {r["run"] for r in q} == {"a", "b"}  # the reference is not compared with itself
     h = read_csv(out / "histograms" / "histograms_grp.csv")
     assert {r["run"] for r in h} == {"ctl", "a", "b"}
+
+
+def test_cold_pool_c_sample(tmp_path):
+    """C is opt-in, uses the upper tail, and a stronger cold pool gives positive effects."""
+    cfg = write_experiment(tmp_path)
+    for n, name in enumerate(("ctl", "a", "b")):
+        for path in (tmp_path / "data" / name).glob("*.nc"):
+            with Dataset(path, "a") as ds:
+                ds["cpc"][:] = ds["cpc"][:] + 6.0 * n
+    text = cfg.read_text().replace(
+        "  statistics:\n", "  statistics:\n    samples: [swath, cold_pool, cold_pool_c]\n"
+    )
+    cfg.write_text(text)
+    assert cli.main(["run", "statistics", "-c", str(cfg), "-e", "grp", "--scope", "experiment"]) == 0
+    out = tmp_path / "out" / "grp" / "statistics"
+    by = {(r["sample"], r["run"]): r for r in read_csv(out / "effect_sizes" / "effect_sizes_grp.csv")}
+    assert {k for k, _ in by} == {"swath", "cold_pool", "cold_pool_c"}
+    a, b = by["cold_pool_c", "a"], by["cold_pool_c", "b"]
+    assert 0 < float(a["cliffs_delta"]) < float(b["cliffs_delta"])
+    assert float(by["cold_pool", "b"]["cliffs_delta"]) < 0
+    assert b["qd90"] != "" and b["qd10"] == ""
+    files = sorted((tmp_path / "data" / "b").glob("*.nc"))
+    s = st.sample(RunInput("b", tuple(files)), st.KINDS["cold_pool_c"], opts())
+    assert s.values.min() >= 10.0
+    assert float(b["extreme"]) == pytest.approx(s.values.max(), rel=1e-5)
+    for name in ("distributions", "histograms", "quantile_differences"):
+        assert (out / name / f"{name}_grp.png").exists(), name
 
 
 def test_reference_is_required_only_where_compared(tmp_path, caplog):

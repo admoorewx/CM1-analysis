@@ -5,19 +5,22 @@ source), ``statistics/swath_coldpool_stats.py`` and ``swath_comparison.py``
 (both two-sample versions of the same comparison, folded in here), and
 ``derecho_correlations.py`` (wind correlations).
 
-For each run, two fields are accumulated over every output time:
+For each run, these fields are accumulated over every output time:
 
 - the **wind swath**: the time maximum of the low-level wind speed at each
   grid point (``swath_field: low_level_wind``, the 10-m wind if written, else
   the lowest model level), or of CM1's own lowest-level swath ``sws``, which
   also catches maxima between outputs (``swath_field: sws``);
-- the **cold pool**: the time minimum of the lowest-level theta'.
+- the **cold pool**: the time minimum of the lowest-level theta';
+- the **cold pool intensity**: the time maximum of CM1's own C (``cpc``, m/s).
+  It is not in the default ``samples``; add ``cold_pool_c`` to plot it.
 
 Each is reduced to a sample of grid points inside the feature (wind at least
-``wind_mask_mps``; theta' at most ``cold_pool_mask_k``) so the background
-environment does not swamp the distribution. The experiment plots compare
-each run's sample with the reference run's: kernel density estimates,
-histograms, quantile differences, and a table of effect sizes (Cliff's delta,
+``wind_mask_mps``; theta' at most ``cold_pool_mask_k``; C at least
+``cold_pool_c_mask_mps``) so the background environment does not swamp the
+distribution. The experiment plots compare each run's sample with the
+reference run's: kernel density estimates, histograms, quantile differences,
+and a table of effect sizes (Cliff's delta,
 Cohen's d, the Kolmogorov-Smirnov statistic D, and quantile differences, see
 :mod:`cm1analysis.stats`). Grid points are spatially autocorrelated, so these
 are descriptive measures; no p-values are reported.
@@ -50,7 +53,7 @@ from ..style import SEVERE_WIND
 log = logging.getLogger(__name__)
 STATISTICS = Category.STATISTICS
 
-SAMPLES = ("swath", "cold_pool")
+SAMPLES = ("swath", "cold_pool")  # drawn by default; KINDS lists every choice
 SWATH_FIELDS = ("low_level_wind", "sws")
 DECILE_PERCENTILES = [0, 5, 10, 20, 30, 40, 50, 60, 70, 80, 90, 95, 100]
 
@@ -64,6 +67,8 @@ common_options(
         "wind_area_mps": SEVERE_WIND,  # footprint area of damaging wind
         "cold_pool_mask_k": -1.0,  # cold-pool sample: points at least this cold
         "cold_pool_area_k": -2.0,  # footprint area of a significant cold pool
+        "cold_pool_c_mask_mps": 10.0,  # cold-pool-intensity sample: points with C at least this
+        "cold_pool_c_area_mps": 20.0,  # footprint area of an intense cold pool
     },
 )
 
@@ -90,6 +95,10 @@ KINDS = {
         "cold_pool", r"Cold pool (minimum $\theta'$ on the lowest model level)", "K", False,
         "cold_pool_mask_k", "cold_pool_area_k",
     ),
+    "cold_pool_c": Kind(
+        "cold_pool_c", "Cold pool intensity (maximum C)", "m s$^{-1}$", True,
+        "cold_pool_c_mask_mps", "cold_pool_c_area_mps",
+    ),
 }  # fmt: skip
 
 
@@ -103,12 +112,13 @@ class Accumulated:
     cell_area_km2: np.ndarray
     swath: np.ndarray | None
     cold_pool: np.ndarray | None
+    cold_pool_c: np.ndarray | None
     swath_label: str
     times: np.ndarray
 
 
 def accumulate(run: RunInput, opt: Mapping[str, Any]) -> Accumulated:
-    """The run's wind swath and cold pool over all of its output times (cached per run)."""
+    """The run's wind swath, cold pool and C over all of its output times (cached per run)."""
     if opt["swath_field"] not in SWATH_FIELDS:
         raise ValueError(f"swath_field must be one of {SWATH_FIELDS}, got {opt['swath_field']!r}")
     extent = None if opt.get("extent_km") is None else tuple(float(v) for v in opt["extent_km"])
@@ -120,10 +130,11 @@ def _accumulate(files: tuple[Path, ...], swath_field: str, extent) -> Accumulate
     with CM1File(files[0]) as first:
         has_swath = satisfied(first, swath_field)
         has_cold = first.has("thpert")
+        has_c = first.has("cpc")
         label = (
             f"lowest-model-level ({first.z_km[0] * 1000:.0f} m, CM1 sws) wind" if swath_field == "sws" else ""
         )
-    swath = cold = None
+    swath = cold = intensity = None
     times, x, y = [], None, None
     for path in files:
         with CM1File(path) as cm1:
@@ -143,8 +154,11 @@ def _accumulate(files: tuple[Path, ...], swath_field: str, extent) -> Accumulate
                 if has_cold:
                     th = frame.read("thpert", level=0)
                     cold = th if cold is None else np.fmin(cold, th)
+                if has_c:
+                    c = frame.read("cpc")
+                    intensity = c if intensity is None else np.fmax(intensity, c)
     area = np.outer(_spacing(y), _spacing(x))
-    return Accumulated(x, y, area, swath, cold, label, np.sort(np.asarray(times)))
+    return Accumulated(x, y, area, swath, cold, intensity, label, np.sort(np.asarray(times)))
 
 
 def _spacing(coord_km: np.ndarray) -> np.ndarray:
@@ -159,7 +173,7 @@ class Sample:
     run: RunInput
     kind: Kind
     values: np.ndarray
-    extreme: float  # domain max (swath) or min (cold pool) of the accumulated field
+    extreme: float  # domain max (swath, C) or min (theta') of the accumulated field
     area_km2: float  # footprint beyond the area threshold
 
     @property
@@ -208,6 +222,8 @@ def _require_reference(ctx: ExperimentContext) -> RunInput:
 def _xlabel(kind: Kind, acc_label: str) -> str:
     if kind.key == "swath":
         return f"Maximum {acc_label} speed ({kind.units})".replace("  ", " ")
+    if kind.key == "cold_pool_c":
+        return f"Maximum cold pool intensity C ({kind.units})"
     return r"Minimum $\theta'$ on the lowest model level (K)"
 
 
@@ -260,7 +276,7 @@ def write_rows(path: Path, header: Sequence[str], rows: Sequence[Sequence[Any]])
 
 
 # ------------------------------------------------------------------ plots
-ANY_SAMPLE = [("low_level_wind", "sws", "thpert")]
+ANY_SAMPLE = [("low_level_wind", "sws", "thpert", "cpc")]
 
 
 @register(
@@ -271,7 +287,7 @@ ANY_SAMPLE = [("low_level_wind", "sws", "thpert")]
     options={"kde_points": 400, "kde_sample_cap": 20000, "seed": 0},
 )
 def distributions(ctx: ExperimentContext) -> None:
-    """Gaussian kernel density estimates of each run's swath and cold-pool sample (reference bold).
+    """Gaussian kernel density estimates of each run's samples (reference bold).
 
     Samples larger than ``kde_sample_cap`` points are subsampled (with a fixed
     ``seed`` per run, so every figure is reproducible) to keep the KDE fast.
@@ -366,7 +382,8 @@ def quantile_differences(ctx: ExperimentContext) -> None:
 
     A line above zero at the right (left) end means the run's strongest winds
     (warmest cold-pool points) exceed the reference's; for the cold pool the
-    left end is the coldest air.
+    left end is the coldest air. For cold pool intensity C the right end is
+    the most intense part.
     """
     reference = _require_reference(ctx)
     opt = ctx.options
@@ -423,7 +440,11 @@ EFFECT_HEADER = [
     STATISTICS,
     scope=Scope.EXPERIMENT,
     requires=ANY_SAMPLE,
-    options={"swath_percentiles": [90, 95, 100], "cold_pool_percentiles": [10, 5, 0]},
+    options={
+        "swath_percentiles": [90, 95, 100],
+        "cold_pool_percentiles": [10, 5, 0],
+        "cold_pool_c_percentiles": [90, 95, 100],
+    },
 )
 def effect_sizes(ctx: ExperimentContext) -> None:
     """Effect size of every run against the reference, and the group's sensitivity summary.
@@ -442,7 +463,7 @@ def effect_sizes(ctx: ExperimentContext) -> None:
     kinds = _kinds(opt)
     fig, axs = _panels(ctx, kinds)
     rows, summary = [], []
-    tails = {"swath": opt["swath_percentiles"], "cold_pool": opt["cold_pool_percentiles"]}
+    tails = {k.key: opt[f"{k.key}_percentiles"] for k in kinds}
     q_header = sorted({float(p) for k in kinds for p in tails[k.key]})
     for ax, kind in zip(axs, kinds, strict=True):
         ref = sample(reference, kind, opt)
@@ -509,8 +530,11 @@ def _report(ctx, reference: RunInput, rows, summary, q_header) -> str:
         f"Swath sample: wind >= {opt['wind_mask_mps']:g} m/s; damaging area: >= {opt['wind_area_mps']:g} m/s",
         f"Cold-pool sample: theta' <= {opt['cold_pool_mask_k']:g} K; "
         f"significant area: <= {opt['cold_pool_area_k']:g} K",
+        f"Cold-pool-intensity sample: C >= {opt['cold_pool_c_mask_mps']:g} m/s; "
+        f"intense area: >= {opt['cold_pool_c_area_mps']:g} m/s",
         "Effect sizes are descriptive: spatial autocorrelation makes p-values meaningless (none given).",
-        "Positive delta / d / QD: the run's values are larger (stronger wind; warmer, weaker cold pool).",
+        "Positive delta / d / QD: the run's values are larger (stronger wind; warmer, weaker cold pool",
+        "in theta', but a stronger cold pool in C).",
         "",
     ]
     head = f"{'run':<16}{'n':>9}{'mean':>9}{'p10':>9}{'p90':>9}{'extreme':>9}{'area km2':>10}"
