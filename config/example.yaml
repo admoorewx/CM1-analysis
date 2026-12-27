@@ -71,12 +71,18 @@ plots:
     lead_extent_km: 40.0      # cold_pool_wind: leading part of the cold pool (Mahoney et al. 2009)
     lead_depth_km: 3.0
   statistics:
+    # samples: [swath, cold_pool, cold_pool_c]   # add cold_pool_c for CM1's cold pool intensity C
     swath_field: low_level_wind  # or sws (CM1's lowest-level swath, catches maxima between outputs)
     wind_mask_mps: 10.0          # swath sample: points at least this windy
     wind_area_mps: 26.0          # damaging-wind footprint area
     cold_pool_mask_k: -1.0       # cold-pool sample: theta' at most this
     cold_pool_area_k: -2.0       # significant cold-pool footprint area
-    effect_sizes: {swath_percentiles: [90, 95, 100], cold_pool_percentiles: [10, 5, 0]}
+    cold_pool_c_mask_mps: 10.0   # cold-pool-intensity sample: CM1's C (cpc) at least this
+    cold_pool_c_area_mps: 20.0   # intense cold-pool footprint area
+    effect_sizes:
+      swath_percentiles: [90, 95, 100]
+      cold_pool_percentiles: [10, 5, 0]
+      cold_pool_c_percentiles: [90, 95, 100]
   pressure:
     # roi_km: [1200, 1300, 700, 800]   # [xmin, xmax, ymin, ymax]; omit to derive it from reflectivity
     buffer_km: 50
