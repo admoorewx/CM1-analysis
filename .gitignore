@@ -28,3 +28,4 @@ jobs/local/
 .vscode/
 .idea/
 .DS_Store
+temp/
