@@ -41,6 +41,7 @@ class Category(StrEnum):
     CROSS_SECTION = "cross_section"
     PRESSURE = "pressure"
     WIND = "wind"
+    TRAILING = "trailing"
 
 
 class Scope(StrEnum):

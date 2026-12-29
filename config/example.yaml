@@ -92,3 +92,9 @@ plots:
     height_km: 1.0            # plan-view height of the figures
   wind:
     wind_partition: {height_km: 5.0}   # level to partition; null for the lowest level
+  trailing:
+    trailing_km: 100.0        # farther than this behind the gust front is trailing, not the line
+    near_km: 20.0             # wind this close to trailing convection is credited to it
+    updraft_mps: 5.0          # convection: column updraft at least this, or 0-3 km downdraft at least downdraft_mps
+    downdraft_mps: 5.0
+    thresholds_mps: [26.0, 33.5]

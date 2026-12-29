@@ -10,5 +10,6 @@ from . import (
     pressure,  # noqa: F401
     statistics,  # noqa: F401
     timeseries,  # noqa: F401
+    trailing,  # noqa: F401
     wind,  # noqa: F401
 )

@@ -15,9 +15,10 @@ consistent set of analysis figures:
 | `cross_section` | Vertical sections through the storm |
 | `pressure` | Vertical momentum forcing: dynamic pressure-gradient force and effective buoyancy |
 | `wind` | Helmholtz partition of the horizontal wind (rotational, divergent, harmonic) |
+| `trailing` | Convection behind the line: its share of the wind swath, and its intensity |
 
-> **Status:** all six categories are ported from the original analysis
-> scripts and tested; `cm1plot list` shows every plot, the fields it needs
+> **Status:** the first six categories are ported from the original analysis
+> scripts, and all are tested; `cm1plot list` shows every plot, the fields it needs
 > and its options.
 
 ## Installation
@@ -98,6 +99,26 @@ it with `roi_km` and turn off the diagnostic tests (`sensitivity: []`,
 `crop_test: false`, `frame_test: false`) for production runs. The wind
 partition can also be run on its own with `python -m cm1analysis.wind`.
 
+### Trailing convection
+
+`trailing` separates convection behind the line from the line itself, by
+distance from the gust front, and reports what it adds to the wind swath.
+CM1's swath `sws` is sampled every model step, so where it rises between two
+outputs the new peak happened in that interval and is credited to the region
+the point was in. `trailing_swath` maps the swath with and without the peaks
+set by trailing convection, `trailing_wind_area` shows strong-wind area by
+region through time, `trailing_intensity` compares updraft cores with the
+line's, and `trailing_regions` draws the regions so the definitions can be
+checked. The `trailing_swath` CSV repeats the attribution for other values of
+`trailing_km` and `near_km`. Peaks set before the first file cannot be
+attributed, so pass the whole run where possible. The swath "without" trailing
+convection is bookkeeping on one simulation, not a sensitivity experiment. See
+`cm1analysis/trailing.py`.
+
+```bash
+cm1plot run trailing /path/to/control -o images/
+```
+
 ### Resubmitting a job that ran out of time
 
 By default every run redraws all of its figures. When a plot finishes without
@@ -168,6 +189,7 @@ src/cm1analysis/
   sections.py     Storm-following cross-section placement, storm motion, section cache
   stats.py        Effect sizes and sample statistics (Cohen's d, Cliff's delta, K-S D, ...)
   pressure/       Vertical momentum forcing: Poisson solves for DVPGF and effective buoyancy
+  trailing.py     Regions behind the gust front, swath attribution, updraft cores
   wind/           Lynch (1989) partition of the horizontal wind on the C-grid
   config.py       YAML configuration
   style.py        Shared colormaps, font sizes and figure saving
