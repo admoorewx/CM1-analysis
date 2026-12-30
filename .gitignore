@@ -22,6 +22,7 @@ slurm-*.out
 
 # Machine-specific configuration (real paths, accounts, emails)
 config/local/
+config/oscer.yaml
 jobs/local/
 
 # Editors and OS
