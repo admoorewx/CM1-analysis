@@ -16,6 +16,7 @@ consistent set of analysis figures:
 | `pressure` | Vertical momentum forcing: dynamic pressure-gradient force and effective buoyancy |
 | `wind` | Helmholtz partition of the horizontal wind (rotational, divergent, harmonic) |
 | `trailing` | Convection behind the line: its share of the wind swath, its intensity and its effect on the cold pool |
+| `mechanism` | Each step from updraft to surface wind, per metre of line, compared across experiments |
 
 > **Status:** the first six categories are ported from the original analysis
 > scripts, and all are tested; `cm1plot list` shows every plot, the fields it needs
@@ -138,6 +139,41 @@ On a cluster, [`jobs/trailing.sbatch`](jobs/trailing.sbatch) runs the check and
 then the plots as a job array, one task per group of plots that share a pass
 over the files.
 
+### From updraft to surface wind
+
+`mechanism` measures each step of one proposed chain, so runs can be compared
+step by step: updraft air flux, condensate lifted, cooling, downdraft air flux,
+cold pool intensity C, surface pressure rise, strongest wind in the lowest 3 km,
+surface wind, width of severe wind, and growth of the severe swath
+(`cm1analysis/mechanism.py`). Everything is averaged in coordinates that follow
+the gust front, along the whole line, and amounts are per metre of line
+(`cm1analysis/frontal.py`). Each figure comes for the whole line and for its
+core, the rows within `core_km` of the apex.
+
+- `mechanism_timeseries` and `mechanism_composite` (one run): every step through
+  time, and the mean structure against distance from the front.
+- `mechanism_compare`: change of each step from the reference run. Its CSV also
+  holds the environment (CAPE, lapse rate, shear, mean wind) and quantities that
+  explain a step, such as cooling by type and the surface-to-1 km wind ratio.
+- `mechanism_links`: each step against the one before it, a point per run, and
+  how far each run departs from the common line. A departure marks the step where
+  something other than the step before it is at work.
+- `mechanism_compare_timeseries`: a line per run, for up to 12 runs.
+
+`-e all` compares every job experiment at once, which the links need: a group of
+five runs is too few for a dependable line. Runs with missing fields, no line or
+output shorter than `period_s` (default 2-8 h) are named on the figure. The links
+are associations between simulations, not proof of cause. The error bars show
+variability in time; how much two runs of the same environment differ by chance
+needs a small ensemble.
+
+The first plot of a run reads all of its output and saves small sums under
+`<output>/.cache/frontal`; later plots reuse them. Changing a zone option that
+the sums depend on (`bin_km`, `line_km`, `core_km`, the front definition,
+`thresholds_mps`) rereads the output, while `period_s` and `lead_km` do not. Use
+[`jobs/mechanism.sbatch`](jobs/mechanism.sbatch): an array task per run, then the
+comparisons.
+
 ### Resubmitting a job that ran out of time
 
 By default every run redraws all of its figures. When a plot finishes without
@@ -210,6 +246,8 @@ src/cm1analysis/
   pressure/       Vertical momentum forcing: Poisson solves for DVPGF and effective buoyancy
   trailing.py     Regions behind the gust front, swath attribution, updraft cores
   trailing_coldpool.py  Cooling by region, arrival composites, parcel trajectories
+  frontal.py      Sums by distance from the gust front and height, saved per output file
+  mechanism.py    Steps from updraft to surface wind, environment, links between steps
   wind/           Lynch (1989) partition of the horizontal wind on the C-grid
   config.py       YAML configuration
   style.py        Shared colormaps, font sizes and figure saving

@@ -71,7 +71,11 @@ def main(argv: Sequence[str] | None = None) -> int:
     run.add_argument("category", choices=[str(c) for c in registry.Category])
     run.add_argument("paths", nargs="*", type=Path, help="run directory, or CM1 files of one run")
     run.add_argument("-c", "--config", type=Path, help="YAML config (paths, experiments, plot options)")
-    run.add_argument("-e", "--experiment", help="experiment group from the config to plot")
+    run.add_argument(
+        "-e",
+        "--experiment",
+        help="experiment group from the config to plot; 'all' for every job experiment together",
+    )
     run.add_argument("--reference", help="reference run 'group/run' for comparisons (overrides config)")
     run.add_argument("-o", "--output", type=Path, help="output directory (overrides config)")
     run.add_argument("--name", help="run name for output paths (default: the directory name)")
@@ -92,7 +96,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     run.add_argument(
         "--no-cache",
         action="store_true",
-        help="recompute timeseries metrics instead of reusing values saved under <output>/.cache",
+        help="recompute timeseries and mechanism values instead of reusing those saved under <output>/.cache",
     )
     run.set_defaults(func=_run)
 

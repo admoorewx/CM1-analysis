@@ -42,6 +42,7 @@ class Category(StrEnum):
     PRESSURE = "pressure"
     WIND = "wind"
     TRAILING = "trailing"
+    MECHANISM = "mechanism"
 
 
 class Scope(StrEnum):

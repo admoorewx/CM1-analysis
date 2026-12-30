@@ -67,6 +67,15 @@ class Config:
     jobs: Jobs = field(default_factory=Jobs)
 
     def experiment(self, name: str) -> dict[str, Run]:
+        """Runs of one group; "all" (unless a group has that name) is every job experiment together."""
+        if name == "all" and name not in self.experiments:
+            merged: dict[str, Run] = {}
+            for group in self.job_experiments():
+                for key, run in self.experiment(group).items():
+                    if key in merged and merged[key].path != run.path:
+                        raise ConfigError(f"run name {key!r} is used in more than one experiment group")
+                    merged[key] = run
+            return merged
         try:
             return self.experiments[name]
         except KeyError:

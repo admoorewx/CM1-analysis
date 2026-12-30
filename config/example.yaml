@@ -100,3 +100,8 @@ plots:
     downdraft_mps: 5.0
     thresholds_mps: [26.0, 33.5]
     # trailing_parcels: {follow_s: 5100, every_s: 3600}   # release parcels every hour, follow each for 85 min
+  mechanism:
+    period_s: [7200, 28800]   # comparisons average over this part of the run
+    line_km: 50.0             # the line reaches this far behind the gust front
+    lead_km: 20.0             # wind is averaged this far behind the front
+    core_km: 50.0             # rows this close to the apex are the core of the line
