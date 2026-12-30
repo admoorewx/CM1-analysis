@@ -52,3 +52,16 @@ def test_config_values(tmp_path, capsys):
     for key, value in expected.items():
         assert cli.main(["config", str(path), key]) == 0
         assert capsys.readouterr().out == value + "\n"
+
+
+def test_check_reports_a_truncated_file(tmp_path, capsys):
+    from conftest import write_run
+
+    files = write_run(tmp_path / "ctl", ntimes=3)
+    args = ["check", "planar", str(tmp_path / "ctl")]
+    cli.main(args)
+    assert "cannot be read" not in capsys.readouterr().out
+    files[-1].write_bytes(files[-1].read_bytes()[:-2000])
+    assert cli.main(args) == 1
+    out = capsys.readouterr().out
+    assert "cm1out_000003.nc: cannot be read" in out and "2 time(s)" in out

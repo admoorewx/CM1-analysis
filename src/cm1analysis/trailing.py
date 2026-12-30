@@ -4,8 +4,10 @@ Regions, for one output time
     The gust front is the forward (east) edge of the largest surface cold pool
     (lowest-level theta' <= ``cp_threshold_k``), followed row by row from the
     apex until it jumps by more than ``max_jump_km``, so the cold pools of cells
-    beyond the ends of the line are not taken for the line. Systems are assumed
-    to move toward +x. Distance is the shortest distance to that curve, not the
+    beyond the ends of the line are not taken for the line. A front spanning
+    less than ``min_line_km`` north to south is not a line yet: without this, the
+    pool of one early cell would make every cell far west of it "trailing".
+    Systems are assumed to move toward +x. Distance is the shortest distance to that curve, not the
     west-east distance, which is several times larger along the ends of a bow.
 
     ======== =====================================================================
@@ -73,6 +75,7 @@ TRAILING_CONVECTION = (Region.SHIELD, Region.BAND)
 DEFAULTS: dict[str, Any] = {
     "cp_threshold_k": -1.0,
     "max_jump_km": 30.0,
+    "min_line_km": 100.0,
     "line_km": 50.0,
     "trailing_km": 100.0,
     "near_km": 20.0,
@@ -100,6 +103,14 @@ def gust_front(thpert: np.ndarray, threshold: float, max_jump: int) -> np.ndarra
         while 0 <= j < east.size and east[j] >= 0 and abs(east[j] - east[j - step]) <= max_jump:
             edge[j] = east[j]
             j += step
+    return edge
+
+
+def line_front(thpert: np.ndarray, opt: Mapping[str, Any], dx: float, dy: float) -> np.ndarray:
+    """:func:`gust_front` with the options applied; all -1 while it is shorter than min_line_km."""
+    edge = gust_front(thpert, opt["cp_threshold_k"], round(opt["max_jump_km"] / dx))
+    if (edge >= 0).sum() * dy < opt["min_line_km"]:
+        edge[:] = -1
     return edge
 
 
@@ -156,9 +167,10 @@ class Snapshot:
         o = self.opt
         self.convection = (self.updraft >= o["updraft_mps"]) | (self.downdraft <= -o["downdraft_mps"])
 
-    def to_convection(self, trailing_km: float) -> np.ndarray:
-        """Distance (km) to the nearest convective column that is itself trailing."""
-        source = self.convection & self.behind & (self.dist > trailing_km)
+    def to_convection(self, trailing_km: float, downdrafts_only: bool = False) -> np.ndarray:
+        """Distance (km) to the nearest convective (or downdraft) column that is itself trailing."""
+        source = self.downdraft <= -self.opt["downdraft_mps"] if downdrafts_only else self.convection
+        source = source & self.behind & (self.dist > trailing_km)
         if not source.any():
             return np.full(source.shape, np.inf)
         return ndimage.distance_transform_edt(~source, sampling=self.spacing)
@@ -193,7 +205,7 @@ def read_snapshot(cm1: CM1File, time: int, opt: Mapping[str, Any]) -> Snapshot:
         raise ValueError(f"{cm1.path.name}: no model levels in the updraft or downdraft layer")
     thpert = cm1.read("thpert", time, level=0)
     cref = cm1.read("cref", time)
-    edge = gust_front(thpert, opt["cp_threshold_k"], round(opt["max_jump_km"] / dx))
+    edge = line_front(thpert, opt, dx, dy)
     dist, behind = front_distance(edge, cm1.x_km.size, dx, dy)
     return Snapshot(
         seconds=float(cm1.times[time]),

@@ -9,6 +9,7 @@ attributed.
 from __future__ import annotations
 
 import csv
+import logging
 from collections.abc import Mapping, Sequence
 from functools import lru_cache
 from pathlib import Path
@@ -19,6 +20,7 @@ from matplotlib.colors import BoundaryNorm, ListedColormap
 from matplotlib.patches import Patch
 
 from .. import trailing as tr
+from .. import trailing_coldpool as cp
 from ..io import iter_times
 from ..pipeline import RunContext, RunInput, TimeContext
 from ..registry import Category, Scope, common_options, register
@@ -26,6 +28,8 @@ from ..stats import cliffs_delta, cliffs_label
 from ..style import SEVERE_WIND, SIG_SEVERE_WIND
 from ..trailing import Region
 from ._common import FIELD_STYLES, WIND, colorbar, km_axes, opaque, panel_grid, planview, time_label
+
+log = logging.getLogger(__name__)
 
 TRAILING = Category.TRAILING
 common_options(
@@ -275,3 +279,244 @@ def trailing_intensity(ctx: RunContext) -> None:
     )
     png = ctx.save(fig)
     write_rows(png.with_suffix(".csv"), rows)
+
+
+# ----------------------------------------------------------------- cold pool
+COLD_REQUIRES = [*REQUIRES, "prs", "prspert", "th"]
+COLD_FIELDS = {
+    "thpert": r"$\theta'$, lowest level (K)",
+    "cpc": "Cold pool intensity C (m s$^{-1}$)",
+    "cph": "Cold pool depth (m)",
+}
+
+
+def _definitions(options: Mapping) -> dict:
+    return {k: options[k] for k in tr.DEFAULTS}
+
+
+@register(
+    "trailing_cooling",
+    TRAILING,
+    requires=[*COLD_REQUIRES, cp.COOLING_TERMS],
+    scope=Scope.RUN,
+    options={"split_km": 1.0},
+)
+def trailing_cooling(ctx: RunContext) -> None:
+    """Microphysical cooling below the freezing level, by region, in two layers."""
+    opt, split = _definitions(ctx.options), ctx.options["split_km"]
+    times, budgets, rows = [], [], []
+    for cm1, index, seconds in iter_times(ctx.run.files):
+        region = tr.read_snapshot(cm1, index, opt).regions()
+        budget = cp.cooling_by_region(cm1, index, region, split)
+        area = np.bincount(region.ravel(), minlength=len(Region)) * cm1.dx * cm1.dy / 1e6
+        times.append(seconds)
+        budgets.append(budget)
+        for (term, layer), watts in budget.items():
+            rows += [
+                {
+                    "seconds": seconds,
+                    "layer": layer,
+                    "term": term,
+                    "region": q.name.lower(),
+                    "cooling_tw": float(watts[q]),
+                    "area_km2": float(area[q]),
+                }
+                for q in list(Region)[1:]
+            ]
+    shown = [q for q in list(Region)[1:] if q != Region.AHEAD]
+    fig, axs = plt.subplots(1, 2, figsize=(15, 6), layout="constrained")
+    names = {"low": f"Below {split:g} km", "upper": f"{split:g} km to the freezing level"}
+    for ax, (layer, title) in zip(axs, names.items(), strict=True):
+        total = np.array([sum(w for (_, lay), w in b.items() if lay == layer) for b in budgets])
+        ax.stackplot(
+            np.asarray(times) / 3600.0,
+            total[:, shown].T,
+            colors=[COLORS[q] for q in shown],
+            labels=[NAMES[q] for q in shown],
+        )
+        ax.set_title(title, fontsize=ctx.fonts["title"])
+        ax.set_xlabel("Time (h)", fontsize=ctx.fonts["axis_label"])
+        ax.set_ylabel("Cooling (TW)", fontsize=ctx.fonts["axis_label"])
+    handles = axs[0].get_legend_handles_labels()
+    fig.legend(*handles, loc="outside lower center", ncols=3, fontsize=ctx.fonts["legend"])
+    fig.suptitle(
+        f"{ctx.run.display_name}: evaporation, melting and sublimation", fontsize=ctx.fonts["suptitle"]
+    )
+    write_rows(ctx.save(fig).with_suffix(".csv"), rows)
+
+
+@register(
+    "trailing_arrival",
+    TRAILING,
+    requires=[*REQUIRES, "cpc", "cph"],
+    scope=Scope.RUN,
+    options={"pre": 3, "post": 6, "hit_km": 5.0},
+)
+def trailing_arrival(ctx: RunContext) -> None:
+    """Cold pool change where trailing convection arrives, against matched points without it."""
+    opt = _definitions(ctx.options)
+    data: dict[str, list] = {k: [] for k in (*COLD_FIELDS, "near", "down", "mask", "dist")}
+    times = []
+    for cm1, index, seconds in iter_times(ctx.run.files):
+        snap = tr.read_snapshot(cm1, index, opt)
+        times.append(seconds)
+        data["thpert"].append(snap.thpert)
+        data["cpc"].append(cm1.read("cpc", index))
+        data["cph"].append(cm1.read("cph", index))
+        data["near"].append(snap.to_convection(opt["trailing_km"]).astype(np.float32))
+        data["down"].append(snap.to_convection(opt["trailing_km"], downdrafts_only=True).astype(np.float32))
+        data["mask"].append(snap.behind & (snap.dist > opt["trailing_km"]))
+        data["dist"].append(snap.dist.astype(np.float32))
+        cell_km = cm1.dx / 1000.0
+    step = np.diff(times)
+    if step.size == 0 or np.ptp(step) > 1.0:
+        raise ValueError("the arrival composite needs evenly spaced output times")
+    stack = {k: np.stack(data.pop(k)) for k in list(data)}
+    near, down, mask, dist = (stack.pop(k) for k in ("near", "down", "mask", "dist"))
+    keys = ("pre", "post", "hit_km")
+    for what, trigger in (("convection", near), ("downdraft", down)):
+        c = cp.arrival_composite(
+            stack,
+            near,
+            mask,
+            dist,
+            cell_km,
+            cold_k=opt["cp_threshold_k"],
+            trigger=trigger,
+            **{k: ctx.options[k] for k in keys},
+        )
+        _arrival_figure(ctx, c, what, step[0] / 60.0)
+
+
+def _arrival_figure(ctx: RunContext, c: cp.Composite, what: str, step_min: float) -> None:
+    minutes = c.lags * step_min
+    fig, axs = plt.subplots(2, 3, figsize=(18, 9), sharex=True, layout="constrained")
+    rows = []
+    for col, (name, label) in enumerate(COLD_FIELDS.items()):
+        ax = axs[0, col]
+        ax.plot(
+            minutes, c.event[name], color=COLORS[Region.BAND], lw=2.2, label=f"{what.capitalize()} arrives"
+        )
+        ax.plot(minutes, c.control[name], color="0.4", lw=2.2, ls="--", label="Matched, no convection")
+        ax.set_title(label, fontsize=ctx.fonts["title"])
+        ax = axs[1, col]
+        ax.fill_between(minutes, c.low[name], c.high[name], color=COLORS[Region.BAND], alpha=0.25, lw=0)
+        ax.plot(minutes, c.event[name] - c.control[name], color=COLORS[Region.BAND], lw=2.2)
+        ax.set_xlabel("Minutes from arrival", fontsize=ctx.fonts["axis_label"])
+        for a in axs[:, col]:
+            a.axhline(0.0, color="k", lw=0.8)
+            a.axvline(0.0, color="k", lw=0.8, ls=":")
+            a.grid(True, alpha=0.3)
+        rows += [
+            {
+                "field": name,
+                "minutes": float(m),
+                "arrival": float(c.event[name][n]),
+                "control": float(c.control[name][n]),
+                "difference": float(c.event[name][n] - c.control[name][n]),
+                "low95": float(c.low[name][n]),
+                "high95": float(c.high[name][n]),
+                "points": c.events,
+                "blocks": c.blocks,
+            }
+            for n, m in enumerate(minutes)
+        ]
+    axs[0, 0].set_ylabel("Change since before arrival", fontsize=ctx.fonts["axis_label"])
+    axs[1, 0].set_ylabel("Difference (95% interval)", fontsize=ctx.fonts["axis_label"])
+    axs[0, 0].legend(fontsize=ctx.fonts["legend"])
+    fig.suptitle(
+        f"{ctx.run.display_name}: cold pool where trailing {what} arrives ({c.events:,} points)",
+        fontsize=ctx.fonts["suptitle"],
+    )
+    write_rows(ctx.save(fig, suffix=what).with_suffix(".csv"), rows)
+
+
+@register(
+    "trailing_parcels",
+    TRAILING,
+    requires=[*REQUIRES, "uinterp", "vinterp", "winterp"],
+    scope=Scope.RUN,
+    options={
+        "heights_km": [0.1, 0.5, 1.0, 2.0, 3.0],
+        "lead_km": 20.0,
+        "start_s": None,  # earliest release; None = the first output
+        "follow_s": 5100.0,  # how long parcels are followed
+        "every_s": 3600.0,  # time between releases
+    },
+)
+def trailing_parcels(ctx: RunContext) -> None:
+    """Does air from trailing convection gain on the gust front, and where did the front's air come from?"""
+    entries = [(cm1.path, index, seconds) for cm1, index, seconds in iter_times(ctx.run.files)]
+    o = ctx.options
+    opt = _definitions(o)
+    done = 0
+    for start, end in cp.parcel_periods([e[2] for e in entries], o["follow_s"], o["every_s"], o["start_s"]):
+        period = [e for e in entries if start - 0.5 <= e[2] <= end + 0.5]
+        if len(period) < 2:
+            raise ValueError("parcel trajectories need at least two output times")
+        try:
+            study = cp.parcel_study(period, opt, o["heights_km"], lead_km=o["lead_km"])
+        except cp.NoParcelsError as exc:  # expected before the line and its trailing convection form
+            log.info("no parcels for %.0f-%.0f s: %s", start, end, exc)
+            continue
+        _parcel_figure(ctx, study, opt)
+        done += 1
+    if not done:
+        raise ValueError("no period starts with trailing convection and ends with a gust front")
+
+
+def _parcel_figure(ctx: RunContext, s: cp.ParcelStudy, opt: Mapping) -> None:
+    minutes = (s.seconds - s.seconds[0]) / 60.0
+    fig, axs = plt.subplots(1, 2, figsize=(16, 6.5), layout="constrained")
+    rows = []
+    for n, z in enumerate(s.heights):
+        color = plt.get_cmap("viridis")(n / max(1, len(s.heights) - 1) * 0.9)
+        lag = s.forward_lag[:, s.forward_height == z]
+        d = s.forward_dist[:, s.forward_height == z]
+        kept = np.isfinite(d).all(axis=0)
+        b = s.backward_dist[:, s.backward_height == z]
+        row = {"start_s": float(s.seconds[0]), "end_s": float(s.seconds[-1])}
+        row |= {"height_km": z, "forward_n": d.shape[1], "forward_kept": int(kept.sum())}
+        if kept.any():
+            gain = lag[0, kept] - lag[-1, kept]
+            change = lag[:, kept] - lag[0, kept]
+            mid, top = np.median(change, axis=1), np.percentile(change, 1, axis=1)
+            axs[0].plot(minutes, mid, color=color, lw=2.2, label=f"{z:g} km")
+            axs[0].plot(minutes, top, color=color, lw=1.0, ls=":")
+            row |= {
+                "median_gain_km": float(np.median(gain)),
+                "p99_gain_km": float(np.percentile(gain, 99)),
+                "gained_pct": 100.0 * float((gain > 0).mean()),
+                "closest_km": float(d[:, kept].min()),
+                "reached_line_pct": 100.0 * float((d[-1, kept] <= opt["trailing_km"]).mean()),
+            }
+        else:
+            row |= dict.fromkeys(
+                ("median_gain_km", "p99_gain_km", "gained_pct", "closest_km", "reached_line_pct"), np.nan
+            )
+        came = (b > opt["trailing_km"]).any(axis=0)
+        first = np.array([v[np.isfinite(v)][0] for v in b.T])
+        row |= {
+            "backward_n": b.shape[1],
+            "backward_kept": int(np.isfinite(b).all(axis=0).sum()),
+            "from_ahead_pct": 100.0 * float((first < 0).mean()),
+            "ever_trailing_pct": 100.0 * float(came.mean()),
+        }
+        axs[1].plot(
+            minutes, 100.0 * np.nanmean(np.where(np.isfinite(b), b < 0, np.nan), axis=1), color=color, lw=2.2
+        )
+        rows.append(row)
+    axs[0].axhline(0.0, color="k", lw=0.8)
+    axs[0].set_title("From trailing convection, forward", fontsize=ctx.fonts["title"])
+    axs[0].set_ylabel("Change in distance behind the apex (km)", fontsize=ctx.fonts["axis_label"])
+    axs[0].legend(title="Release height", fontsize=ctx.fonts["legend"])
+    axs[1].set_title("Within the leading cold pool at the end, backward", fontsize=ctx.fonts["title"])
+    axs[1].set_ylabel("Parcels ahead of the front (%)", fontsize=ctx.fonts["axis_label"])
+    for ax in axs:
+        ax.set_xlabel(f"Minutes after {s.seconds[0]:.0f} s", fontsize=ctx.fonts["axis_label"])
+        ax.grid(True, alpha=0.3)
+    fig.suptitle(
+        f"{ctx.run.display_name}: solid, median; dotted, the 1% that gain most on the front",
+        fontsize=ctx.fonts["suptitle"],
+    )
+    write_rows(ctx.save(fig, float(s.seconds[0])).with_suffix(".csv"), rows)

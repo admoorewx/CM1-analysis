@@ -15,7 +15,7 @@ consistent set of analysis figures:
 | `cross_section` | Vertical sections through the storm |
 | `pressure` | Vertical momentum forcing: dynamic pressure-gradient force and effective buoyancy |
 | `wind` | Helmholtz partition of the horizontal wind (rotational, divergent, harmonic) |
-| `trailing` | Convection behind the line: its share of the wind swath, and its intensity |
+| `trailing` | Convection behind the line: its share of the wind swath, its intensity and its effect on the cold pool |
 
 > **Status:** the first six categories are ported from the original analysis
 > scripts, and all are tested; `cm1plot list` shows every plot, the fields it needs
@@ -115,9 +115,28 @@ attributed, so pass the whole run where possible. The swath "without" trailing
 convection is bookkeeping on one simulation, not a sensitivity experiment. See
 `cm1analysis/trailing.py`.
 
+Three more plots look at the cold pool (`cm1analysis/trailing_coldpool.py`).
+`trailing_cooling` integrates the `cbud*` cooling over each region.
+`trailing_arrival` composites the cold pool where trailing convection arrives,
+against matched points it never came near. `trailing_parcels` follows air
+forward from trailing convection, and backward from just behind the gust
+front. It does this for periods of `follow_s`, one every `every_s` and the last
+ending with the run, with one figure and CSV per period named by its start.
+Periods that begin without trailing convection are left out.
+
+Nothing is trailing until the gust front spans `min_line_km` north to south, so
+the scattered cells before the line forms are not counted. For a full
+simulation, look through the `trailing_regions` figures first: every number
+depends on the regions being right at all stages of the storm.
+
 ```bash
+cm1plot check trailing /path/to/control      # every file readable, times in order, fields present
 cm1plot run trailing /path/to/control -o images/
 ```
+
+On a cluster, [`jobs/trailing.sbatch`](jobs/trailing.sbatch) runs the check and
+then the plots as a job array, one task per group of plots that share a pass
+over the files.
 
 ### Resubmitting a job that ran out of time
 
@@ -190,6 +209,7 @@ src/cm1analysis/
   stats.py        Effect sizes and sample statistics (Cohen's d, Cliff's delta, K-S D, ...)
   pressure/       Vertical momentum forcing: Poisson solves for DVPGF and effective buoyancy
   trailing.py     Regions behind the gust front, swath attribution, updraft cores
+  trailing_coldpool.py  Cooling by region, arrival composites, parcel trajectories
   wind/           Lynch (1989) partition of the horizontal wind on the C-grid
   config.py       YAML configuration
   style.py        Shared colormaps, font sizes and figure saving

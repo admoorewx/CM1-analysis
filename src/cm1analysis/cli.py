@@ -33,6 +33,18 @@ def main(argv: Sequence[str] | None = None) -> int:
     inv.add_argument("--fields", action="store_true", help="list every field with its grid location")
     inv.set_defaults(func=_inventory)
 
+    chk = sub.add_parser(
+        "check",
+        help="check that every file of a run can be read, before a long job",
+        description="Open every file of a run and report unreadable or truncated files, output "
+        "times that do not increase or are unevenly spaced, and fields that a category's plots "
+        "need. Exits with status 1 on any problem except uneven spacing.",
+    )
+    chk.add_argument("category", choices=[str(c) for c in registry.Category])
+    chk.add_argument("paths", nargs="+", type=Path, help="run directory, or CM1 files of one run")
+    chk.add_argument("-c", "--config", type=Path, help="YAML config (for its file_pattern)")
+    chk.set_defaults(func=_check)
+
     lst = sub.add_parser("list", help="list registered plots")
     lst.add_argument("--category", choices=[str(c) for c in registry.Category])
     lst.set_defaults(func=_list)
@@ -202,6 +214,37 @@ def _config(args: argparse.Namespace) -> int:
         times = jobs.times if args.key == "times" or jobs.compare_times is None else jobs.compare_times
         print(",".join(f"{t:g}" for t in times))
     return 0
+
+
+# ---------------------------------------------------------------- check
+def _check(args: argparse.Namespace) -> int:
+    pattern = load_config(args.config).file_pattern if args.config else DEFAULT_PATTERN
+    run = RunInput.from_paths(args.paths, pattern)
+    specs = registry.plots(args.category)
+    problems: list[str] = []
+    times: list[float] = []
+    for path in run.files:
+        try:
+            with CM1File(path) as cm1:
+                here = cm1.times.tolist()
+                _, skipped = registry.check(cm1, specs=specs)
+        except (OSError, ValueError) as exc:
+            problems.append(f"{path.name}: cannot be read ({exc})")
+            continue
+        problems += [f"{path.name}: {name} needs {', '.join(unmet)}" for name, unmet in skipped.items()]
+        for t in here:
+            if times and t <= times[-1]:
+                problems.append(f"{path.name}: time {t:g} s does not follow {times[-1]:g} s")
+            times.append(t)
+    print(f"{run.name}: {len(run.files)} file(s), {len(times)} time(s)", end="")
+    print(f", {_fmt_times(times)}" if times else "")
+    steps = Counter(round(b - a) for a, b in zip(times[:-1], times[1:], strict=True))
+    if len(steps) > 1:
+        print("  uneven output interval: " + ", ".join(f"{n} x {s} s" for s, n in steps.most_common()))
+    for problem in problems:
+        print(f"  PROBLEM {problem}")
+    print(f"{len(problems)} problem(s)")
+    return 1 if problems else 0
 
 
 # ------------------------------------------------------------ inventory

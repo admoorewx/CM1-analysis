@@ -36,6 +36,14 @@ def test_gust_front_follows_the_largest_pool_and_stops_at_a_jump():
     assert (tr.gust_front(np.zeros((4, 5)), -1.0, 30) == -1).all()
 
 
+def test_a_short_front_is_not_a_line():
+    th = np.zeros((200, 100))
+    th[20:60, 10:60] = -5.0
+    assert (tr.line_front(th, tr.DEFAULTS, 1.0, 1.0) == -1).all()
+    th[20:150, 10:60] = -5.0
+    assert (tr.line_front(th, tr.DEFAULTS, 1.0, 1.0) >= 0).sum() == 130
+
+
 def test_front_distance_is_the_shortest_distance():
     edge = np.arange(100)  # a front running diagonally
     dist, behind = tr.front_distance(edge, 100, 1.0, 1.0)
@@ -116,9 +124,11 @@ def test_plots_end_to_end(tmp_path):
     config = tmp_path / "c.yaml"
     config.write_text(
         f"output_dir: {tmp_path / 'out'}\ndpi: 40\n"
-        "plots: {trailing: {thresholds_mps: [15.0], core_mps: 1.0, trailing_km: 2.0, line_km: 1.0}}\n"
+        "plots: {trailing: {thresholds_mps: [15.0], core_mps: 1.0, "
+        "trailing_km: 2.0, line_km: 1.0, min_line_km: 0}}\n"
     )
-    assert cli.main(["run", "trailing", str(tmp_path / "ctl"), "-c", str(config)]) == 0
+    plots = "trailing_regions,trailing_swath,trailing_wind_area,trailing_intensity"
+    assert cli.main(["run", "trailing", str(tmp_path / "ctl"), "-c", str(config), "--plots", plots]) == 0
     out = tmp_path / "out" / "ctl" / "trailing"
     assert len(list((out / "trailing_regions").glob("*.png"))) == 3
     rows = list(csv.DictReader((out / "trailing_swath" / "trailing_swath_ctl.csv").open()))
