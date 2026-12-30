@@ -45,6 +45,7 @@ MAX_LINES = 12  # more runs than this cannot be told apart in a line plot
 PART_NAMES = {"line": "whole line", "core": "core of the line"}
 SHORT = {
     "air_up": "Updraft\nair flux", "condensate_up": "Condensate\nlifted", "cooling": "Cooling",
+    "mp_cooling": "Net\ncooling",
     "air_down": "Downdraft\nair flux", "cold_pool_c": "Cold\npool C", "pressure_rise": "Pressure\nrise",
     "jet": "Wind max\n0-3 km", "sfc_wind": "Surface\nwind", "severe_width": "Severe\nwidth",
     "swath_rate": "Swath\ngrowth",
@@ -169,8 +170,11 @@ def mechanism_composite(ctx: RunContext) -> None:
 
         with np.errstate(divide="ignore", invalid="ignore"):
             mean = lambda name: total(name) / total("n")  # noqa: B023, E731
-            cooling = sum(mean(t) for t in fr.COOLING_TERMS if t in r.data)
-            condensate = sum(mean(f"path_{q}") for q in fr.SPECIES if f"path_{q}" in r.data) * 1000.0
+            absent = np.full((r.z_km.size, x.size), np.nan)
+            terms = [t for t in fr.COOLING_TERMS if t in r.data]
+            species = [q for q in fr.SPECIES if f"path_{q}" in r.data]
+            cooling = sum(mean(t) for t in terms) if terms else absent
+            condensate = sum(mean(f"path_{q}") for q in species) * 1000.0 if species else absent
             panels = [
                 ("Vertical velocity", mean("w"), W_STYLE),
                 ("Condensate", condensate, CONDENSATE_STYLE),
@@ -185,6 +189,12 @@ def mechanism_composite(ctx: RunContext) -> None:
             ]
         fig, axs = plt.subplots(3, 2, figsize=(18, 14), sharex=True, sharey=True, layout="constrained")
         for ax, (title, field, style) in zip(axs.flat, panels, strict=True):
+            if not np.isfinite(field).any():
+                ax.text(
+                    0.5, 0.5, "Not in this run's output", transform=ax.transAxes, ha="center", fontsize=14
+                )
+                ax.set_title(title, fontsize=ctx.fonts["title"], loc="left")
+                continue
             filled = ax.contourf(
                 x, r.z_km, field, levels=style.levels, cmap=style.cmap, norm=style.norm, extend=style.extend
             )
@@ -244,6 +254,8 @@ def _members(ctx: ExperimentContext, part: str) -> tuple[list[Member], list[str]
             notes.append(f"{run.name}: output covers only {r.seconds[0]:g}-{r.seconds[-1]:g} s")
         if r.unreadable:
             notes.append(f"{run.name}: {len(r.unreadable)} unreadable file(s) left out")
+        if r.missing:
+            notes.append(f"{run.name}: output lacks {', '.join(r.missing)}; steps that need them are blank")
         members.append(Member(run, r, summary, values))
     for note in notes:
         log.warning("%s", note)
@@ -383,7 +395,7 @@ def mechanism_links(ctx: ExperimentContext) -> None:
         notes = notes + [f"{a}: same simulation as {b}; counted once in the fits" for a, b in same.items()]
         fits = {}
         departures = np.full((len(members), len(mech.LINKS)), np.nan)
-        fig, axs = plt.subplots(2, 4, figsize=(25, 13), layout="constrained")
+        fig, axs = plt.subplots(2, 5, figsize=(30, 13), layout="constrained")
         for n, (ax, (a, b)) in enumerate(zip(axs.flat, mech.LINKS, strict=True)):
             x, y = (np.array([m.mean[q] for m in members]) for q in (a, b))
             ex, ey = (np.array([m.summary.error[q] for m in members]) for q in (a, b))

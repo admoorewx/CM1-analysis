@@ -53,6 +53,7 @@ def write_storm(path, seconds, front=150, strength=1.0, skew=0.0, drop=(), sws=N
             ("nj", NY),
             ("nk", nz),
             ("nip1", NX + 1),
+            ("njp1", NY + 1),
             ("nkp1", nz + 1),
             ("time", None),
         ):
@@ -78,7 +79,10 @@ def write_storm(path, seconds, front=150, strength=1.0, skew=0.0, drop=(), sws=N
                 var(name, ("time", "nj", "ni"), a[None], "m/s")
         ustag = np.repeat(base(U0), 2, axis=2)[:, :, : NX + 1]
         var("u", ("time", "nk", "nj", "nip1"), ustag[None], "m/s")
-        var("upert", ("time", "nk", "nj", "nip1"), 0 * ustag[None], "m/s")
+        for name in ("v", "vpert"):
+            var(name, ("time", "nk", "njp1", "ni"), np.zeros((1, nz, NY + 1, NX)), "m/s")
+        if "upert" not in drop:
+            var("upert", ("time", "nk", "nj", "nip1"), 0 * ustag[None], "m/s")
     return path
 
 
@@ -196,6 +200,40 @@ def test_a_truncated_file_is_left_out_and_named(tmp_path):
     assert r.unreadable == (files[1].name,)
 
 
+OPTIONAL = ("upert", "qg", "qr", "cbudevp", "cbudmltg")
+
+
+def test_a_run_without_hydrometeors_or_cooling_keeps_its_other_steps(tmp_path):
+    full = frontal.reduce_run(write_storm_run(tmp_path / "full"), OPT)
+    part = frontal.reduce_run(write_storm_run(tmp_path / "part", drop=OPTIONAL), OPT)
+    assert full.missing == []
+    assert part.missing == ["hydrometeors", "cooling terms (cbud*)"]
+    a, b = mechanism.series(full, OPT), mechanism.series(part, OPT)
+    blank = {"condensate_up", "cooling", "cooling_evap", "cooling_melt", "cooling_low", "graupel_hail"}
+    blank |= {"condensate_per_air", "cooling_per_condensate", "shear_over_c"}
+    for name in mechanism.QUANTITIES:
+        if name in blank:
+            assert np.isnan(b[name]).all() and np.isfinite(a[name]).all()
+        else:
+            np.testing.assert_allclose(a[name], b[name], err_msg=name)
+
+
+def test_initial_wind_without_upert_is_the_corner_column(tmp_path):
+    with CM1File(write_storm(tmp_path / "f.nc", 0.0, front=-1, drop=("upert",))) as cm1:
+        assert not cm1.has("upert")
+        assert frontal.base_profiles(cm1)["u0"] == pytest.approx(U0)
+    with CM1File(write_storm(tmp_path / "late.nc", 300.0, drop=("upert",))) as cm1:
+        assert np.isnan(frontal.base_profiles(cm1)["u0"]).all()  # unknown, not the changed wind
+
+
+def test_fields_missing_from_one_file_are_blank_only_there(tmp_path):
+    files = write_storm_run(tmp_path / "ctl", n=3)
+    write_storm(files[2], 10800.0, front=192, drop=OPTIONAL)
+    r = frontal.reduce_run(files, OPT)
+    assert np.isfinite(mechanism.series(r, OPT)["cooling"]).tolist() == [True, True, False]
+    assert "hydrometeors at some times" in r.missing
+
+
 def test_zones_must_fit_the_bins(tmp_path):
     with pytest.raises(ValueError, match="multiple of bin_km"):
         frontal.bin_edges(OPT | {"line_km": 52.0})
@@ -254,12 +292,13 @@ def config(tmp_path):
     for name, strength in strengths.items():
         write_storm_run(tmp_path / name, strength=strength)
     write_storm_run(tmp_path / "bad", drop=("qvpert",))
+    write_storm_run(tmp_path / "part", strength=0.6, drop=OPTIONAL)
     path = tmp_path / "cfg.yaml"
     path.write_text(
         "output_dir: out\nreference: control/ctl\ndpi: 40\n"
         "experiments:\n  control: {ctl: {path: ctl}}\n"
         "  a: {a1: {path: a1, label: weak}, a2: {path: a2, label: weaker}, bad: {path: bad}}\n"
-        "  b: {b1: {path: b1, label: weak}, b2: {path: b2}}\n"
+        "  b: {b1: {path: b1, label: weak}, b2: {path: b2}, part: {path: part}}\n"
         "plots: {mechanism: {period_s: [3600, 14400], thresholds_mps: [15, 18]}}\n"
     )
     return path
@@ -288,7 +327,10 @@ def test_plots_end_to_end(config, tmp_path, caplog):
     # Every group together.
     assert cli.main([*run, "-e", "all", "--scope", "experiment"]) == 0
     rows = read(out / "all/mechanism/mechanism_links/mechanism_links_all_departures_line.csv")
-    assert list(rows) == ["ctl", "a1", "a2", "b1", "b2", "fit:slope", "fit:rank_r", "fit:n"]
+    assert list(rows) == ["ctl", "a1", "a2", "b1", "b2", "part", "fit:slope", "fit:rank_r", "fit:n"]
+    assert rows["part"]["cooling->cold_pool_c"] == "" != rows["part"]["mp_cooling->cold_pool_c"]
+    assert "part: output lacks hydrometeors, cooling terms (cbud*)" in caplog.text
+    assert cli.main([*run, str(tmp_path / "part")]) == 0
     # Cooling and C both scale with storm strength (air density changes the cooling slightly).
     assert float(rows["fit:slope"]["cooling->cold_pool_c"]) == pytest.approx(1.0, abs=0.05)
 

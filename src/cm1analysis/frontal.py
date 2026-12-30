@@ -44,9 +44,9 @@ log = logging.getLogger(__name__)
 
 COOLING_TERMS = ("cbudevp", "cbudmltg", "cbudmlth", "cbudsubg", "cbudsubh")
 SPECIES = ("qc", "qr", "qi", "qs", "qg", "qhl", "qh")
+# Hydrometeors and the cooling terms are used where a run has them (see Reduced.missing).
 REQUIRES = [
-    "sws", "thpert", "th", "prs", "prspert", "qv", "qvpert", "uinterp", "vinterp", "u", "upert", "winterp",
-    SPECIES, COOLING_TERMS,
+    "sws", "thpert", "th", "prs", "prspert", "qv", "qvpert", "uinterp", "vinterp", "winterp",
 ]  # fmt: skip
 DEFAULTS: dict[str, Any] = {
     "cp_threshold_k": trailing.DEFAULTS["cp_threshold_k"],
@@ -80,6 +80,23 @@ class Reduced:
     def centers_km(self) -> np.ndarray:
         return 0.5 * (self.edges_km[1:] + self.edges_km[:-1])
 
+    @property
+    def missing(self) -> list[str]:
+        """Optional inputs that some or all of the run's output lacks."""
+        groups = {
+            "hydrometeors": [f"up_{q}" for q in SPECIES],
+            "cooling terms (cbud*)": COOLING_TERMS,
+            "mptend": ["mp_cooling"],
+        }
+        out = []
+        for label, names in groups.items():
+            have = [self.data[n] for n in names if n in self.data]
+            if not have:
+                out.append(label)
+            elif any(np.isnan(a).any() for a in have):
+                out.append(f"{label} at some times")
+        return out
+
 
 def bin_edges(opt: Mapping[str, Any]) -> np.ndarray:
     step = float(opt["bin_km"])
@@ -92,14 +109,20 @@ def bin_edges(opt: Mapping[str, Any]) -> np.ndarray:
 
 
 def base_profiles(cm1: CM1File) -> dict[str, np.ndarray]:
-    """The horizontally uniform initial state: z (km), theta (K), p (Pa), qv (kg/kg), u and v (m/s)."""
-    pairs = {"th0": ("th", "thpert"), "p0": ("prs", "prspert"), "qv0": ("qv", "qvpert"), "u0": ("u", "upert")}
+    """The horizontally uniform initial state: z (km), theta (K), p (Pa), qv (kg/kg), u and v (m/s).
+
+    Without upert or vpert the wind is that of the corner column at t = 0, and NaN in later output,
+    where the storm has already changed the wind there.
+    """
+    pairs = {"th0": ("th", "thpert"), "p0": ("prs", "prspert"), "qv0": ("qv", "qvpert")}
     out = {key: diagnostics.base_state_profile(cm1, *pair) for key, pair in pairs.items()}
-    out["v0"] = (
-        diagnostics.base_state_profile(cm1, "v", "vpert")
-        if cm1.has("v", "vpert")
-        else np.zeros_like(out["u0"])
-    )
+    for key, total, pert, scalar in (("u0", "u", "upert", "uinterp"), ("v0", "v", "vpert", "vinterp")):
+        if cm1.has(total, pert):
+            out[key] = diagnostics.base_state_profile(cm1, total, pert)
+        elif cm1.times[0] == 0:
+            out[key] = cm1.read(scalar, 0, y=0, x=0, dtype=np.float64)
+        else:
+            out[key] = np.full(cm1.z_km.size, np.nan)
     return {"z": np.asarray(cm1.z_km), **out}
 
 
@@ -290,6 +313,14 @@ def _reduce_run(files: tuple[Path, ...], frozen: tuple, cache_dir: Path | None, 
     return _combine(files, edges, map(_reduce_file, *args), opt)
 
 
+def _join(parts, name: str) -> np.ndarray:
+    """One field over all files, NaN at the times of files that lack it."""
+    shape = next(p[name].shape[1:] for p in parts if name in p)
+    return np.concatenate(
+        [p[name] if name in p else np.full((p["seconds"].size, *shape), np.nan) for p in parts]
+    )
+
+
 def _combine(files, edges, parts, opt) -> Reduced:
     kept, unreadable, areas, swath = [], [], [], None
     for path, part in zip(files, parts, strict=True):
@@ -307,8 +338,8 @@ def _combine(files, edges, parts, opt) -> Reduced:
     seconds = np.concatenate([p["seconds"] for p in kept])
     if (np.diff(seconds) <= 0).any():
         raise ValueError(f"{files[0].parent}: output times do not increase")
-    names = [n for n in kept[0] if n.startswith("d_")]
-    data = {n[2:]: np.concatenate([p[n] for p in kept]) for n in names}
+    names = dict.fromkeys(n for p in kept for n in p if n.startswith("d_"))
+    data = {n[2:]: _join(kept, n) for n in names}
     data["swath_km2"] = np.asarray(areas)
     first = kept[0]
     return Reduced(

@@ -62,7 +62,7 @@ EXTRAS: dict[str, Quantity] = {
     "cooling_melt": Quantity("Cooling by graupel and hail melting", "MW m$^{-1}$"),
     "cooling_subl": Quantity("Cooling by graupel and hail sublimation", "MW m$^{-1}$"),
     "cooling_low": Quantity("Cooling below 3 km", "MW m$^{-1}$"),
-    "mp_cooling": Quantity("Cooling, sum of negative net microphysics (check)", "MW m$^{-1}$"),
+    "mp_cooling": Quantity("Net microphysical cooling (mptend < 0)", "MW m$^{-1}$"),
     "graupel_hail": Quantity("Graupel and hail mass", "10$^3$ kg m$^{-1}$"),
     "condensate_per_air": Quantity("Condensate per updraft air", "g kg$^{-1}$"),
     "cooling_per_condensate": Quantity("Cooling per condensate lifted", "MJ kg$^{-1}$"),
@@ -131,7 +131,9 @@ def series(r: Reduced, opt: Mapping[str, Any], part: str = "line") -> dict[str, 
 
         out: dict[str, np.ndarray] = {}
         out["air_up"] = profile("air_up").max(axis=1) / 1e3
-        out["condensate_up"] = sum(profile(f"up_{q}") for q in species).max(axis=1)
+        absent = np.full(r.seconds.size, np.nan)  # for quantities whose fields were not written
+        lifted = sum(profile(f"up_{q}") for q in species).max(axis=1) if species else absent
+        out["condensate_up"] = lifted
         out["cooling"] = cooling(COOLING_TERMS)
         out["air_down"] = -profile("air_down")[:, r.z_km <= 3.0].min(axis=1) / 1e3
         out["cold_pool_c"] = mean("cpc", line)
@@ -316,6 +318,9 @@ LINKS: tuple[tuple[str, str], ...] = (
     ("air_up", "condensate_up"),
     ("condensate_up", "cooling"),
     ("cooling", "cold_pool_c"),
+    # Net microphysical cooling stands in for the terms above in runs that did not write them.
+    ("air_up", "mp_cooling"),
+    ("mp_cooling", "cold_pool_c"),
     ("cold_pool_c", "pressure_rise"),
     ("cold_pool_c", "jet"),
     ("jet", "sfc_wind"),

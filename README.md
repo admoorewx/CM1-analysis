@@ -162,7 +162,9 @@ core, the rows within `core_km` of the apex.
 
 `-e all` compares every job experiment at once, which the links need: a group of
 five runs is too few for a dependable line. Runs with missing fields, no line or
-output shorter than `period_s` (default 2-8 h) are named on the figure. The links
+output shorter than `period_s` (default 2-8 h) are named on the figure. A run
+without hydrometeors or `cbud*` keeps its other steps; for cooling, compare it
+through net microphysical cooling (`mptend`), which every run with that field has. The links
 are associations between simulations, not proof of cause. The error bars show
 variability in time; how much two runs of the same environment differ by chance
 needs a small ensemble.
